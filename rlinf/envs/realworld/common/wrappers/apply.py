@@ -49,6 +49,9 @@ from rlinf.envs.realworld.common.wrappers.reward_done_wrapper import (
 from rlinf.envs.realworld.common.wrappers.spacemouse_intervention import (
     SpacemouseIntervention,
 )
+from rlinf.envs.realworld.common.wrappers.ur5e_spacemouse_intervention import (
+    UR5eSpacemouseIntervention,
+)
 
 
 def _load_dexhand_intervention():
@@ -203,6 +206,55 @@ def apply_dual_franka_joint_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gy
             env,
             gripper_enabled=True,
             **pico_cfg,
+        )
+
+    env = _apply_keyboard_wrapper(env, cfg.get("keyboard_reward_wrapper", None))
+    return env
+
+
+def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
+    """Wrapper stack for the UR5e env.
+
+    UR5e takes 7-D end-effector pose increments and returns a joint/TCP-state +
+    camera-frame observation. The Cartesian-pose wrappers used by the Franka
+    single-arm stack (``RelativeFrame`` / ``Quat2EulerWrapper``) are still
+    intentionally NOT applied: they expect a quaternion TCP pose in the
+    observation, whereas UR5e reports axis-angle, and ``RelativeFrame`` would
+    re-express actions in a frame the env does not use. ``GripperCloseEnv`` is
+    likewise skipped so the full 7-D action reaches the robot.
+
+    The stack applies only:
+      * the SpaceMouse teleop intervention wrapper, which supplies the
+        ``intervene_action`` / ``intervene_flag`` infos used for BC targets
+        (GELLO is not supported here -- see below); and
+      * the keyboard wrapper selected by ``keyboard_reward_wrapper``:
+        ``rlt_policy_switch`` for RLT Stage-2 (produces ``rlt_switch_flags`` to
+        hand control from the frozen VLA to the Stage-2 actor), or ``start_end``
+        for teleop data collection (produces ``keyboard_event`` / ``keyboard_phase``
+        recording boundaries consumed by ``collect_real_data.py``).
+    """
+    config = env.get_wrapper_attr("config")
+
+    use_spacemouse = cfg.get("use_spacemouse", False)
+    use_gello = cfg.get("use_gello", False)
+    _validate_teleop_mode(use_spacemouse=use_spacemouse, use_gello=use_gello)
+
+    if not config.is_dummy and use_spacemouse:
+        # UR5e-specific wrapper rather than the base SpacemouseIntervention: it
+        # scales the deflection into the env's normalized EE-delta units (and
+        # still does IK itself under action_mode="joint").
+        sm_cfg = dict(cfg.get("spacemouse", {}))
+        env = UR5eSpacemouseIntervention(env, gripper_enabled=True, **sm_cfg)
+
+    if not config.is_dummy and use_gello:
+        # GelloIntervention reads a 7-D quaternion TCP pose and a 3-entry
+        # [pos, ori, gripper] action scale (Franka conventions). UR5e reports a
+        # 6-D axis-angle pose and a 6-entry per-axis scale, so the wrapper would
+        # mis-drive the arm rather than fail. Refuse instead of guessing.
+        raise NotImplementedError(
+            "use_gello=True is not supported for UR5e: GelloIntervention "
+            "assumes a quaternion TCP pose and Franka-style action_scale. "
+            "Use use_spacemouse=True for UR5e teleop."
         )
 
     env = _apply_keyboard_wrapper(env, cfg.get("keyboard_reward_wrapper", None))

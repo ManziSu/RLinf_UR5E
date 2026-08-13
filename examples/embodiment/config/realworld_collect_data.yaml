@@ -54,7 +54,7 @@ env:
     data_collection:
       enabled: True
       save_dir: ${runner.logger.log_path}/collected_data
-      export_format: "pickle"      # or "pickle"
+      export_format: "lerobot"      # or "pickle"
       only_success: True
       robot_type: "panda"
       fps: 10

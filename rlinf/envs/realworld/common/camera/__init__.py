@@ -13,11 +13,13 @@
 # limitations under the License.
 
 from .base_camera import BaseCamera, CameraInfo
+from .basler_camera import BaslerCamera
 from .realsense_camera import RealSenseCamera
 
 __all__ = [
     "BaseCamera",
     "CameraInfo",
+    "BaslerCamera",
     "RealSenseCamera",
     "create_camera",
 ]
@@ -31,6 +33,7 @@ def create_camera(camera_info: CameraInfo) -> BaseCamera:
     * ``"realsense"`` / ``"rs"`` — Intel RealSense (requires ``pyrealsense2``)
     * ``"zed"`` — Stereolabs ZED (requires the ZED SDK / ``pyzed``)
     * ``"lumos"`` — LUMOS V4L2 USB camera (requires ``opencv-python``)
+    * ``"basler"`` — Basler industrial cameras (requires ``pypylon``)
     """
     camera_type = camera_info.camera_type.lower()
     if camera_type == "zed":
@@ -43,6 +46,8 @@ def create_camera(camera_info: CameraInfo) -> BaseCamera:
         from .lumos_camera import LumosCamera
 
         return LumosCamera(camera_info)
+    if camera_type == "basler":
+        return BaslerCamera(camera_info)
     raise ValueError(
-        f"Unsupported camera_type={camera_type!r}. Supported types: 'realsense', 'zed', 'lumos'."
+        f"Unsupported camera_type={camera_type!r}. Supported types: 'realsense', 'zed', 'lumos', 'basler'."
     )

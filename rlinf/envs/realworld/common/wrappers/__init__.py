@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from .apply import (
     apply_dual_franka_joint_wrappers,
     apply_single_arm_wrappers,
+    apply_ur5e_wrappers,
 )
 from .dual_euler_obs import DualQuat2EulerWrapper
 from .dual_gello_joint_intervention import DualGelloJointIntervention
@@ -36,6 +37,7 @@ from .reward_done_wrapper import (
     KeyboardRewardDoneWrapper,
 )
 from .spacemouse_intervention import SpacemouseIntervention
+from .ur5e_spacemouse_intervention import UR5eSpacemouseIntervention
 
 if TYPE_CHECKING:
     from .dexhand_intervention import DexHandIntervention
@@ -57,8 +59,10 @@ __all__ = [
     "Quat2EulerWrapper",
     "RelativeFrame",
     "SpacemouseIntervention",
+    "UR5eSpacemouseIntervention",
     "apply_dual_franka_joint_wrappers",
     "apply_single_arm_wrappers",
+    "apply_ur5e_wrappers",
 ]
 
 

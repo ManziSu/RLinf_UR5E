@@ -73,6 +73,9 @@ from rlinf.models.embodiment.openpi.dataconfig.robocasa_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.robotwin_aloha_dataconfig import (
     LeRobotAlohaDataConfig,
 )
+from rlinf.models.embodiment.openpi.dataconfig.ur5e_dataconfig import (
+    UR5eJointDataConfig,
+)
 
 _CONFIGS = [
     TrainConfig(
@@ -580,6 +583,41 @@ _CONFIGS = [
             assets=AssetsConfig(asset_id="assets/droid"),
         ),
         pytorch_weight_path="checkpoints/torch/pi05_droid_polaris",
+    ),
+    # ---- UR5e peg-insertion RLT (joint-space, 7-D absolute joint actions) ----
+    # Uses UR5eJointDataConfig, a minimal pass-through transform for joint-space
+    # control (no rotation_6d conversion, no delta-action computation). The 25-D
+    # UR5e state (gripper_position + joint_positions + joint_velocities +
+    # tcp_pose + tcp_velocity) and 7-D actions [q1..q6, gripper] pass through
+    # as-is. The name keeps the pi05_ prefix so openpi_action_model.py selects
+    # the correct token-length branch (substring-matched at line ~1377).
+    TrainConfig(
+        name="pi05_ur5e_state",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=20, discrete_state_input=True
+        ),
+        data=UR5eJointDataConfig(
+            repo_id="ur5e_peg_insertion_rlt_stage1",  # overridable via openpi_data
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(
+                assets_dir="checkpoints/torch/pi05_ur5e_pretrained/assets"
+            ),
+            output_action_dim=7,
+            pad_state=False,
+            default_prompt="insert the peg in the hole",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "checkpoints/jax/pi05_base"
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+        seed=0,
+        batch_size=16,
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        num_workers=8,
+        num_train_steps=5_000,
+        log_interval=5,
+        save_interval=250,
     ),
 ]
 

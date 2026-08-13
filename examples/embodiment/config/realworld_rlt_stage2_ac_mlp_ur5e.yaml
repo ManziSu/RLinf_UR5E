@@ -1,0 +1,271 @@
+defaults:
+  # UR5e env config (replaces the Franka realworld_peg_insertion default).
+  - env/realworld_ur5e_peg_insertion@env.train
+  - env/realworld_ur5e_peg_insertion@env.eval
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor:
+      node_group: "4090"
+      placement: 0
+    env:
+      node_group: ur5e
+      placement: 0
+    rollout:
+      node_group: "4090"
+      placement: 0
+  node_groups:
+    - label: "4090"
+      node_ranks: 0
+    - label: ur5e
+      node_ranks: 1
+      hardware:
+        # Must match @Hardware.register() in rlinf/scheduler/hardware/robots/ur5e.py
+        type: UR5e
+        configs:
+          - robot_ip: "192.168.1.10"   # Update with your UR5e IP
+            camera_serials: []         # Add RealSense serial numbers
+            camera_type: "realsense"
+            controller_node_rank: 1
+            node_rank: 1
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: "../results"
+    project_name: rlinf-rlt
+    experiment_name: "realworld_rlt_stage2_ac_mlp_ur5e"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: 8000
+  max_steps: -1
+
+  only_eval: False
+  val_check_interval: -1
+  save_interval: -1
+
+  # Resume a saved Stage2 run from a full RLinf checkpoint directory.
+  # Do NOT point this to the Stage1 OpenPI checkpoint.
+  resume_dir: null
+  # Optional single Stage2 weight file (e.g. actor/model_state_dict/full_weights.pt).
+  # Keep null for scratch Stage2 training.
+  ckpt_path: null
+
+algorithm:
+  update_epoch: 8
+  group_size: 1
+  agg_q: min
+  actor_agg_q: q1
+  enable_drq: False
+  q_head_type: ${actor.model.q_head_type}
+
+  adv_type: embodied_sac
+  loss_type: rlt_ac
+  loss_agg_func: "token-mean"
+
+  # RLT Stage2 actor loss: actor_loss = -q_weight * Q + bc_weight * BC
+  q_weight: 0.1
+  bc_weight: 5
+
+  # Reference-action dropout on the actor input (RLT Stage2).
+  reference_dropout_prob: 0.5
+
+  bootstrap_type: standard
+  gamma: 0.96
+  tau: 0.005
+
+  # Alpha is fixed at 0; this is not standard maximum-entropy SAC.
+  entropy_tuning:
+    alpha_type: fixed_alpha
+    initial_alpha: 0.0
+    optim:
+      lr: 3.0e-4
+      lr_scheduler: torch_constant
+      clip_grad: 10.0
+
+  replay_buffer:
+    enable_cache: True
+    cache_size: 200
+    min_buffer_size: 2
+    sample_window_size: 200
+    auto_save: False
+
+  target_update_freq: 1
+  target_update_type: all
+  train_actor_steps: 2
+  critic_actor_ratio: 4
+  critic_subsample_size: 0
+  backup_entropy: False
+
+env:
+  group_name: "EnvGroup"
+
+  train:
+    rollout_epoch: 1
+    total_num_envs: 1
+    auto_reset: True
+    ignore_terminations: False
+    # 'b' key -> rlt_switch_flags latches True -> Stage2 actor takes over from VLA.
+    keyboard_reward_wrapper: rlt_policy_switch
+    max_episode_steps: 300
+    max_steps_per_rollout_epoch: 300
+    use_spacemouse: True
+    use_gello: False
+    spacemouse:
+      pos_scale: 0.01   # metres/step; tune for peg-insertion finesse
+      rot_scale: 0.02   # radians/step
+    override_cfg:
+      is_dummy: False
+      use_dense_reward: False
+      max_num_steps: 300
+      # Update with your actual peg-insertion target pose [x, y, z, rx, ry, rz].
+      target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]
+      success_hold_steps: 1
+      # Robotiq serial port — required to actuate the gripper during training.
+      gripper_port: null  # e.g. "/dev/ttyUSB0"
+
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 1
+    auto_reset: True
+    ignore_terminations: False
+    keyboard_reward_wrapper: rlt_policy_switch
+    max_episode_steps: 100
+    max_steps_per_rollout_epoch: 100
+    use_fixed_reset_state_ids: False
+    group_size: 1
+    use_spacemouse: True
+    use_gello: False
+    spacemouse:
+      pos_scale: 0.01
+      rot_scale: 0.02
+    override_cfg:
+      is_dummy: False
+      use_dense_reward: False
+      max_num_steps: 100
+      target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]
+      success_hold_steps: 1
+      gripper_port: null
+    video_cfg:
+      save_video: True
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  group_name: "RolloutGroup"
+  generation_backend: "huggingface"
+  enable_offload: False
+  pipeline_stage_num: 1
+
+  collect_transitions: True
+  collect_prev_infos: False
+
+  # Synced Stage2 MLP policy on rollout workers.
+  # Built from actor.model during training; receives fresh weights via weight_syncer.
+  # Keep model_path null for scratch training; use runner.ckpt_path to load weights.
+  model:
+    model_path: null
+    precision: ${actor.model.precision}
+    action_dim: ${actor.model.action_dim}
+    num_action_chunks: ${actor.model.num_action_chunks}
+    ref_num_action_chunks: ${actor.model.ref_num_action_chunks}
+
+  # Frozen Stage1 pi0.5 + RLT token transformer.
+  # Point model_path at the FSDP actor sub-directory produced by Stage1 SFT:
+  #   logs/<stage1_run>/checkpoints/global_step_<N>/actor
+  # Do NOT put the Stage1 checkpoint under model.model_path or actor.model.model_path.
+  rlt_feature_model:
+    model_type: "openpi"
+    precision: null
+    is_lora: False
+    model_path: "/path/to/logs/ur5e_rlt_stage1_sft_pi05/checkpoints/global_step_<N>/actor"
+
+    openpi_data:
+      # Must match Stage1's repo_id and the repo_id used for norm_stats computation.
+      repo_id: "ur5e_peg_insertion_rlt_stage1"
+      # Explicit norm_stats path so Stage2 never reads stale stats from a
+      # mismatched checkpoint.
+      norm_stats_path: "/path/to/assets/ur5e_peg_insertion_rlt_stage1/norm_stats.json"
+
+    openpi:
+      config_name: "pi05_franka_state"  # matches Stage1; change if you added pi05_ur5e_state
+      num_images_in_input: 1            # 1 wrist_0 camera; set 2 if extra_view connected
+      action_chunk: ${actor.model.ref_num_action_chunks}
+      num_steps: 4
+      # state_indices: [] keeps the full raw UR5e state (25D) as Stage2 proprio.
+      # To use a 19D subset matching Franka layout, set e.g. [0,13,14,15,16,17,18,19,20,21,22,23,24].
+      state_indices: []
+      noise_method: "flow_noise"
+      noise_params: [0.16, 0.12, 200]
+      joint_logprob: True
+      use_rlt: True
+      rlt_prefix_seq_len: 1024
+      rlt_image_only: False
+      rlt_use_mask: True
+
+  enable_torch_compile: True
+  enable_cuda_graph: False
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+
+  micro_batch_size: 256
+  global_batch_size: 256
+  seed: 1234
+  enable_offload: False
+
+  # actor.model describes the Stage2 MLP head shape only.
+  # Do NOT set model_path here for Stage1; use runner.resume_dir/ckpt_path to
+  # resume or load an existing Stage2 checkpoint.
+  model:
+    model_type: "rlt_mlp_policy"
+    precision: fp32       # fp32 for Q-learning stability
+    add_value_head: False
+    add_q_head: True
+    q_head_type: "default"
+    fixed_std: 0.002
+    is_lora: False
+
+    z_dim: 2048           # RLT token dim (must match Stage1 rlt_embed_dim)
+    # UR5e: proprio = full raw state (25D) from RealWorldEnv._wrap_obs sorted concat.
+    # If you used state_indices above to select a subset, set proprio_dim to len(state_indices).
+    proprio_dim: 25       # <-- 25 for UR5e (was 19 for Franka)
+    action_dim: 7         # 6 joints + gripper
+    num_action_chunks: 10
+    # ref_num_action_chunks MUST equal Stage1's num_action_chunks (action_horizon).
+    ref_num_action_chunks: 20
+
+  optim:
+    clip_grad: 10.0
+    lr: 3e-4
+    lr_scheduler: torch_constant
+
+  critic_optim:
+    clip_grad: 10.0
+    lr: 3e-4
+    lr_scheduler: torch_constant
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "no_shard"
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

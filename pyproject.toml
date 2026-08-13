@@ -136,6 +136,16 @@ gim_arm = [
     "pyrealsense2; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "imageio[ffmpeg]",
 ]
+ur5e = [
+    "numpy",
+    "scipy",
+    "gymnasium",
+    "opencv-python",
+    "ur-rtde; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "pyrealsense2; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "pyspacemouse>=2.0.0",
+    "imageio[ffmpeg]",
+]
 
 [tool.uv]
 conflicts = [
@@ -144,7 +154,8 @@ conflicts = [
       { extra = "embodied" },
       { extra = "franka" },
       { extra = "xsquare_turtle2" },
-      { extra = "gim_arm" }
+      { extra = "gim_arm" },
+      { extra = "ur5e" }
     ],
 ]
 override-dependencies = [

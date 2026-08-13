@@ -1,0 +1,80 @@
+defaults:
+  - env/realworld_ur5e_peg_insertion@env.eval  # ✅ 1. 改为 UR5e 环境配置
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env:
+      node_group: ur5e  # ✅ 2. 改为 ur5e
+      placement: 0
+  node_groups:
+    - label: ur5e  # ✅ 3. 改为 ur5e
+      node_ranks: 0
+      hardware:
+        type: UR5e  # ✅ 4. 改为 UR5e（注意大小写）
+        configs:
+          - robot_ip: "192.168.1.10"  # ✅ 修改为你的 UR5e IP
+            camera_serials: []  # ✅ 添加相机序列号（如果有）
+            camera_type: "realsense"  # ✅ 相机类型  "realsense", "zed", "basler", or "lumos"
+            controller_node_rank: 0
+            node_rank: 0
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: null
+    project_name: rlinf
+    experiment_name: "ur5e-collect-data"  # ✅ 修改实验名称
+    logger_backends: ["tensorboard"] # wandb, swanlab
+  num_data_episodes: 50  # ✅ 目标采集数量
+  record_task_description: False
+
+env:
+  group_name: "UR5eEnvGroup"
+  eval:
+    ignore_terminations: False
+    auto_reset: False
+    use_spacemouse: True
+    # Foot-pedal recording control (KeyboardStartEndWrapper): 'a' start/abort a
+    # recording, 'c' end with success. This drives keyboard_event/keyboard_phase
+    # that collect_real_data.py uses for episode boundaries. Do NOT use
+    # manual_episode_control_only here -- that path needs the leader-follower
+    # keyboard machinery (dosw1 / dual-franka), which UR5e does not implement.
+    keyboard_reward_wrapper: start_end
+    max_episode_steps: 10000
+    override_cfg:
+      # Serial device for the Robotiq gripper Modbus link (required to actuate a
+      # real gripper and record a non-constant gripper proprio channel).
+      gripper_port: null  # e.g. "/dev/ttyUSB0"
+      # Optional per-camera overrides keyed by RealSense serial number.
+      # camera_names:
+      #   "SERIAL1": wrist_0
+      #   "SERIAL2": wrist_1
+      # camera_crop_regions:
+      #   "SERIAL1": [0.4, 0.3, 0.85, 0.7]
+      target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]  # UR5e 目标位姿
+      success_hold_steps: 1
+
+    # Optional SpaceMouse->IK teleop step gains (metres / radians of TCP motion
+    # per unit deflection per step). Lower for finer peg-insertion control.
+    spacemouse:
+      pos_scale: 0.01
+      rot_scale: 0.02
+
+    data_collection:
+      enabled: True
+      save_dir: ${runner.logger.log_path}/collected_data
+      export_format: "lerobot"  # RLT Stage-1 SFT ingests LeRobot datasets
+      only_success: True
+      robot_type: "ur5e"
+      fps: 10
+      finalize_interval: 100
+      resume: True  # 支持断点续传

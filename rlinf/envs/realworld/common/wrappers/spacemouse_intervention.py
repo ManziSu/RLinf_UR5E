@@ -39,9 +39,32 @@ class SpacemouseIntervention(gym.ActionWrapper):
             self._sync_gripper_action()
 
     def _sync_gripper_action(self) -> None:
-        """Align the cached gripper command with the env gripper state."""
-        state = self.get_wrapper_attr("_franka_state")
-        is_open = bool(getattr(state, "gripper_open", True))
+        """Align the cached gripper command with the env gripper state.
+
+        The underlying robot-state attribute differs across robots (Franka
+        exposes ``_franka_state`` with a bool ``gripper_open``; UR5e exposes
+        ``_state`` with an int ``gripper_state`` where 1 == open), so probe for
+        whichever the wrapped env provides and fall back to "open" if neither
+        carries an interpretable gripper field.
+        """
+        state = None
+        for attr in ("_franka_state", "_state"):
+            try:
+                state = self.get_wrapper_attr(attr)
+            except AttributeError:
+                continue
+            if state is not None:
+                break
+
+        if state is None:
+            is_open = True
+        elif hasattr(state, "gripper_open"):
+            is_open = bool(state.gripper_open)
+        elif hasattr(state, "gripper_state"):
+            is_open = int(state.gripper_state) == 1
+        else:
+            is_open = True
+
         self.gripper_action = sample_gripper_action(is_open=is_open)
 
     def reset(self, **kwargs):
