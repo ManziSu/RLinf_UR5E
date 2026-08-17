@@ -1,0 +1,2 @@
+numpy
+ur_rtde==1.6.3
