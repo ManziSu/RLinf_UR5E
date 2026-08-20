@@ -26,6 +26,7 @@ class UR5eRobotState:
         joint_velocities: 6-DOF joint velocities (rad/s).
         tcp_pose: End-effector pose [x, y, z, rx, ry, rz] (m, Euler XYZ rad).
         tcp_velocity: End-effector velocity [vx, vy, vz, wx, wy, wz] (m/s, rad/s).
+        tcp_force: TCP force/torque [fx, fy, fz, mx, my, mz] (N, Nm).
         gripper_position: Gripper opening width (m), 0.0 = closed.
         gripper_state: Binary gripper state, 0 = closed, 1 = open.
     """
@@ -34,6 +35,7 @@ class UR5eRobotState:
     joint_velocities: np.ndarray = None
     tcp_pose: np.ndarray = None
     tcp_velocity: np.ndarray = None
+    tcp_force: np.ndarray = None
     gripper_position: float = 0.0
     gripper_state: int = 0
 
@@ -46,3 +48,5 @@ class UR5eRobotState:
             self.tcp_pose = np.zeros(6)
         if self.tcp_velocity is None:
             self.tcp_velocity = np.zeros(6)
+        if self.tcp_force is None:
+            self.tcp_force = np.zeros(6)

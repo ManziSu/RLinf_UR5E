@@ -31,6 +31,10 @@ class GripperCloseEnv(gym.ActionWrapper):
     def action(self, action: np.ndarray) -> np.ndarray:
         new_action = np.zeros((7,), dtype=np.float32)
         new_action[:6] = action.copy()
+        # Command "close" explicitly. Envs with a symmetric gripper dead zone
+        # read a neutral 0.0 as "hold current state", which would leave the
+        # gripper wherever it happened to be.
+        new_action[6] = -1.0
         return new_action
 
     def step(self, action):

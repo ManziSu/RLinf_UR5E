@@ -1,5 +1,5 @@
 defaults:
-  - env/realworld_ur5e_peg_insertion@env.eval  # ✅ 1. 改为 UR5e 环境配置
+  - env/realworld_ur5e_peg_manipulation@env.eval  # ✅ UR5e peg manipulation 环境配置
   - override hydra/job_logging: stdout
 
 hydra:
@@ -21,9 +21,9 @@ cluster:
       hardware:
         type: UR5e  # ✅ 4. 改为 UR5e（注意大小写）
         configs:
-          - robot_ip: "192.168.1.10"  # ✅ 修改为你的 UR5e IP
-            camera_serials: []  # ✅ 添加相机序列号（如果有）
-            camera_type: "realsense"  # ✅ 相机类型  "realsense", "zed", "basler", or "lumos"
+          - robot_ip: "192.168.15.1"  # ✅ 修改为你的 UR5e IP
+            camera_serials: ["22993651", "22936333", "24229511"]  # ✅ 填入实际的 Basler 相机序列号
+            camera_type: "basler"  # ✅ 三个腕部 Basler 相机
             controller_node_rank: 0
             node_rank: 0
 
@@ -32,28 +32,55 @@ runner:
   logger:
     log_path: null
     project_name: rlinf
-    experiment_name: "ur5e-collect-data"  # ✅ 修改实验名称
+    experiment_name: "ur5e-collect-peg-manipulation"  # ✅ 修改实验名称
     logger_backends: ["tensorboard"] # wandb, swanlab
-  num_data_episodes: 50  # ✅ 目标采集数量
-  record_task_description: False
+  num_data_episodes: 2000  # ✅ 快速测试：先采集 2 个验证流程
+  record_task_description: True  # ✅ 记录任务描述（必须开启才能保存到episodes.jsonl）
+  # ✅ 关闭 .pt TrajectoryReplayBuffer（demos/ 目录）。数据只由下面的
+  # data_collection wrapper 以 LeRobot 格式写出，避免每帧存两份。
+  save_pt_trajectories: False
 
 env:
   group_name: "UR5eEnvGroup"
   eval:
     ignore_terminations: False
     auto_reset: False
-    use_spacemouse: True
-    # Foot-pedal recording control (KeyboardStartEndWrapper): 'a' start/abort a
-    # recording, 'c' end with success. This drives keyboard_event/keyboard_phase
-    # that collect_real_data.py uses for episode boundaries. Do NOT use
-    # manual_episode_control_only here -- that path needs the leader-follower
-    # keyboard machinery (dosw1 / dual-franka), which UR5e does not implement.
-    keyboard_reward_wrapper: start_end
-    max_episode_steps: 10000
+    # ✅ 使用 SpaceMouse + 键盘组合控制模式
+    # SpaceMouse: XYZ 平移 + 绕 Z 旋转（见下方 spacemouse.rotation_axes）连续
+    # 控制机械臂运动 + 左/右键控制夹爪
+    # 键盘: 控制录制（v开始/中止, n结束, 1-4选端口, x两次退出）
+    use_spacemouse: True  # ✅ 启用 SpaceMouse（连续控制）
+    use_keyboard: False  # ✅ 禁用键盘WASD控制（改用SpaceMouse）
+    # Foot-pedal recording control (KeyboardStartEndWrapper): 'v' start/abort a
+    # recording, 'n' end with success ('b' bumps segment_id). This drives
+    # keyboard_event/keyboard_phase that collect_real_data.py uses for episode
+    # boundaries. Keys changed from f1/f2/f3 to v/b/n to avoid conflicts and
+    # be more accessible during data collection.
+    # ✅ 'x' 两次（5 秒内）确认提前退出采集：已保存的 episode 全部保留，
+    # 正在录制但未按 'n' 结束的那一段会被丢弃。按其他键取消退出请求。
+    keyboard_reward_wrapper: start_end_spacemouse  #start_end ## ✅ 使用 SpaceMouse + 键盘组合模式
+    # ✅ 启用端口选择功能：按v后显示端口菜单，按1-4选择端口
+    enable_port_selection: True
+    max_episode_steps: 300
     override_cfg:
+      robot_ip: "192.168.15.1"  # UR5e robot IP address
+      task_description: "test peg manipulation with UR5e"  # 任务描述
       # Serial device for the Robotiq gripper Modbus link (required to actuate a
       # real gripper and record a non-constant gripper proprio channel).
-      gripper_port: null  # e.g. "/dev/ttyUSB0"
+      # Set to null to use URCap socket connection (port 63352) instead.
+      gripper_port: null  # null = URCap socket (port 63352), or e.g. "/dev/ttyUSB0" for serial
+      gripper_type: "robotiq_2f85"  # Robotiq 2F-85 gripper
+      enable_gripper: true  # Enable gripper control
+      # 三个腕部 Basler 相机配置（填入实际序列号）
+      camera_serials: ["22993651", "22936333", "24229511"]
+      camera_type: "basler"
+      # ✅ 录制分辨率 [宽, 高]。这不是传感器裁剪窗口：AOI 会开到整幅传感器，
+      # 再软件缩放到这个尺寸，所以调小只损失细节，视野不变。
+      camera_resolution: [640, 480]
+      camera_names:
+        "22993651": wrist_0
+        "22936333": wrist_1
+        "24229511": wrist_2
       # Optional per-camera overrides keyed by RealSense serial number.
       # camera_names:
       #   "SERIAL1": wrist_0
@@ -66,15 +93,47 @@ env:
     # Optional SpaceMouse->IK teleop step gains (metres / radians of TCP motion
     # per unit deflection per step). Lower for finer peg-insertion control.
     spacemouse:
-      pos_scale: 0.01
-      rot_scale: 0.02
+      pos_scale: 0.003
+      rot_scale: 0.01
+      # 只保留绕 Z 轴旋转（rotation_frame 所在坐标系，默认 tool），锁住
+      # roll/pitch，避免插拔时把工件带歪。需要完整 6-DOF 时改成 "xyz"。
+      # XYZ 平移不受影响。
+      rotation_axes: z
+
+    # Optional keyboard teleop step gains (metres / radians of TCP motion
+    # per key press per step). Lower for finer control.
+    # Matched to Test_UR/test_ur5e_control_servoL.py, which is the reference
+    # feel: linear_step 0.002 m and angular_step 0.01 rad applied to the
+    # measured TCP pose every 500 Hz servoL cycle.
+    keyboard:
+      pos_scale: 0.002
+      rot_scale: 0.01
 
     data_collection:
       enabled: True
-      save_dir: ${runner.logger.log_path}/collected_data
+      # Actual LeRobot dataset root will be: ${save_dir}/rank_0/id_0/
+      # Point Stage1 SFT and Stage2 RLT configs at that inner directory.
+      #save_dir: ${runner.logger.log_path}/collected_data
+      save_dir: /home/pksun/UR_programs/RLinf/RLinf_UR5E/logs/collect_data/20260820-14:43:18/collected_data
       export_format: "lerobot"  # RLT Stage-1 SFT ingests LeRobot datasets
+      # ✅ LeRobot 格式自动将图像编码为 mp4 视频（use_videos=True 默认启用）：
+      #    videos/chunk-000/<camera_key>/episode_XXXXXX.mp4
+      #    使用 libsvtav1 编码器，CRF=30，yuv420p 格式
+      #    每个相机通道（image, wrist_image-0/1/2）各一个 mp4 文件
       only_success: True
       robot_type: "ur5e"
       fps: 10
       finalize_interval: 100
       resume: True  # 支持断点续传
+
+    # ✅ 按 V 开始录像、按 N 结束，与上面的轨迹采集同步（读的是同一批
+    # info 标志位）。每个 episode 一个目录，每个相机一个 mp4：
+    #   <save_dir>/episode_000/{image,extra_view_image-0,...}.mp4
+    # ⚠️  已禁用：LeRobot 数据格式自带 mp4 视频编码，无需额外录制。
+    episode_video:
+      enabled: False
+      save_dir: ${runner.logger.log_path}/episode_videos
+      fps: 10  # 留空则跟随 data_collection.fps
+      only_success: True  # 按 V 中止或超时的录像会被删掉，和轨迹一致
+      bgr_to_rgb: True  # 相机后端输出 BGR，写 mp4 前转成 RGB
+      resume: True  # 接着已有的 episode_<n> 编号，不覆盖

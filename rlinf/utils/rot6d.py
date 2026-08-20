@@ -24,6 +24,8 @@ from scipy.spatial.transform import Rotation as R
 
 __all__ = [
     "quat_xyzw_to_rot6d",
+    "rotvec_to_rot6d",
+    "rot6d_to_rotvec",
     "rot6d_to_matrix",
     "matrix_to_rot6d",
     "rot6d_to_quat_xyzw",
@@ -108,6 +110,42 @@ def rot6d_to_quat_xyzw(r6: np.ndarray) -> np.ndarray:
     flat = mat.reshape(-1, 3, 3)
     quat = R.from_matrix(flat).as_quat()  # (N, 4), xyzw
     return quat.reshape(*r6.shape[:-1], 4).astype(np.float32)
+
+
+def rotvec_to_rot6d(rotvec: np.ndarray) -> np.ndarray:
+    """Convert axis-angle rotation vector(s) to 6D rotation.
+
+    This is the sign-canonicalizing encoding used for proprioception. An
+    axis-angle vector and its "negated" counterpart (axis flipped, angle
+    ``2*pi - theta``) describe the *same* rotation but are numerically far
+    apart, and a solver reporting poses near ``|rotvec| = pi`` flips between the
+    two representations from one sample to the next. Both map to the same
+    rotation matrix, so both map to the same 6D encoding — the discontinuity
+    disappears.
+
+    Supports batched input: ``(..., 3)`` → ``(..., 6)``.
+    """
+    rotvec = np.asarray(rotvec)
+    if rotvec.shape[-1] != 3:
+        raise ValueError(f"expected trailing dim 3; got {rotvec.shape}")
+    flat = rotvec.reshape(-1, 3)
+    mats = R.from_rotvec(flat).as_matrix()  # (N, 3, 3)
+    r6 = matrix_to_rot6d(mats)  # (N, 6)
+    return r6.reshape(*rotvec.shape[:-1], 6)
+
+
+def rot6d_to_rotvec(r6: np.ndarray) -> np.ndarray:
+    """Convert 6D rotation(s) back to an axis-angle vector.
+
+    Inverse of :func:`rotvec_to_rot6d` up to the representation ambiguity: the
+    result is scipy's canonical rotvec (``|rotvec| <= pi``), which may differ
+    from the original input while denoting the identical rotation.
+    """
+    r6 = np.asarray(r6)
+    mat = rot6d_to_matrix(r6)
+    flat = mat.reshape(-1, 3, 3)
+    rotvec = R.from_matrix(flat).as_rotvec()  # (N, 3)
+    return rotvec.reshape(*r6.shape[:-1], 3).astype(np.float32)
 
 
 def rot6d_to_quat_xyzw_safe(

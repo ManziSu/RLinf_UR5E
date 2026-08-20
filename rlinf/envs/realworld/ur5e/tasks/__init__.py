@@ -20,26 +20,26 @@ import gymnasium as gym
 from gymnasium.envs.registration import register
 
 from rlinf.envs.realworld.common.wrappers import apply_ur5e_wrappers
-from rlinf.envs.realworld.ur5e.tasks.peg_insertion_env import (
-    UR5ePegInsertionConfig as UR5ePegInsertionConfig,
+from rlinf.envs.realworld.ur5e.tasks.peg_manipulation_env import (
+    UR5ePegManipulationConfig as UR5ePegManipulationConfig,
 )
-from rlinf.envs.realworld.ur5e.tasks.peg_insertion_env import (
-    UR5ePegInsertionEnv as UR5ePegInsertionEnv,
+from rlinf.envs.realworld.ur5e.tasks.peg_manipulation_env import (
+    UR5ePegManipulationEnv as UR5ePegManipulationEnv,
 )
 
 
-def create_ur5e_peg_insertion_env(
+def create_ur5e_peg_manipulation_env(
     override_cfg: dict[str, Any],
     worker_info: Any,
     hardware_info: Any,
     env_idx: int,
     env_cfg: Mapping[str, Any],
 ) -> gym.Env:
-    """Factory for the UR5e peg-insertion task.
+    """Factory for the UR5e peg-manipulation task.
 
     The robot/task parameters come from ``override_cfg`` (the ``override_cfg``
-    block in the env YAML), which :class:`UR5ePegInsertionEnv` turns into a
-    :class:`UR5ePegInsertionConfig`.
+    block in the env YAML), which :class:`UR5ePegManipulationEnv` turns into a
+    :class:`UR5ePegManipulationConfig`.
 
     UR5e takes end-effector pose increments, and :func:`apply_ur5e_wrappers`
     applies only the teleop-intervention and keyboard wrappers -- the
@@ -49,7 +49,7 @@ def create_ur5e_peg_insertion_env(
     ``intervene_action`` and the ``rlt_policy_switch`` keyboard wrapper supplies
     ``rlt_switch_flags``, both required by RLT's realworld route.
     """
-    env = UR5ePegInsertionEnv(
+    env = UR5ePegManipulationEnv(
         override_cfg=override_cfg,
         worker_info=worker_info,
         hardware_info=hardware_info,
@@ -59,12 +59,12 @@ def create_ur5e_peg_insertion_env(
 
 
 register(
-    id="UR5ePegInsertionEnv-v1",
-    entry_point="rlinf.envs.realworld.ur5e.tasks:create_ur5e_peg_insertion_env",
+    id="UR5ePegManipulationEnv-v1",
+    entry_point="rlinf.envs.realworld.ur5e.tasks:create_ur5e_peg_manipulation_env",
 )
 
 __all__ = [
-    "UR5ePegInsertionConfig",
-    "UR5ePegInsertionEnv",
-    "create_ur5e_peg_insertion_env",
+    "UR5ePegManipulationConfig",
+    "UR5ePegManipulationEnv",
+    "create_ur5e_peg_manipulation_env",
 ]

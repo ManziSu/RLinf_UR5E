@@ -584,12 +584,16 @@ _CONFIGS = [
         ),
         pytorch_weight_path="checkpoints/torch/pi05_droid_polaris",
     ),
-    # ---- UR5e peg-insertion RLT (joint-space, 7-D absolute joint actions) ----
-    # Uses UR5eJointDataConfig, a minimal pass-through transform for joint-space
-    # control (no rotation_6d conversion, no delta-action computation). The 25-D
-    # UR5e state (gripper_position + joint_positions + joint_velocities +
-    # tcp_pose + tcp_velocity) and 7-D actions [q1..q6, gripper] pass through
-    # as-is. The name keeps the pi05_ prefix so openpi_action_model.py selects
+    # ---- UR5e peg-insertion RLT (TCP delta-pose, rot6d state) ----
+    # Uses UR5eJointDataConfig, which re-encodes the state's TCP orientation as
+    # rot6d (to fix axis-angle sign ambiguity at |rotvec| ~ pi) and maps three
+    # Basler cameras to pi0's base/left_wrist/right_wrist slots. The 19-D raw
+    # state (gripper_position + tcp_force + tcp_pose + tcp_velocity) becomes
+    # 22-D after rot6d expansion. The 7-D actions [dx, dy, dz, drx, dry, drz,
+    # gripper] are **velocity-like commands** integrated by the 500 Hz control
+    # loop, NOT metric pose increments — only valid when replayed through the
+    # same UR5eController stack (see ur5e_dataconfig.py for details).
+    # The name keeps the pi05_ prefix so openpi_action_model.py selects
     # the correct token-length branch (substring-matched at line ~1377).
     TrainConfig(
         name="pi05_ur5e_state",
@@ -604,7 +608,7 @@ _CONFIGS = [
             ),
             output_action_dim=7,
             pad_state=False,
-            default_prompt="insert the peg in the hole",
+            default_prompt="peg manipulation task",
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "checkpoints/jax/pi05_base"

@@ -25,6 +25,9 @@ assert the real-world RLT contract holds:
   ``info["intervene_flag"]`` -- as normalized EE increments under
   ``action_mode="delta_pose"``, or via the controller's ``compute_ik`` as
   ``[q1..q6, gripper]`` under ``action_mode="joint"``.
+* ``rotation_axes`` zeroes the locked rotation axes (default: yaw only) without
+  touching translation, and a locked-axis-only deflection does not latch an
+  intervention.
 
 Run:  python examples/embodiment/test_ur5e_rlt_wrappers.py
 """
@@ -149,6 +152,12 @@ def main():
         def get_action(self):
             return np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), [0, 0]
 
+    class _TwistingExpert:
+        """All three rotation axes deflected, no translation."""
+
+        def get_action(self):
+            return np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), [0, 0]
+
     policy_action = np.arange(7, dtype=np.float32)
 
     # ---- UR5eSpacemouseIntervention: idle passthrough (delta_pose) ----
@@ -171,7 +180,7 @@ def main():
     assert np.allclose(act[1:6], 0.0), f"only +x should move, got {act[:6]}"
     assert np.all(np.abs(act[:6]) <= 1.0), "delta action must stay within [-1, 1]"
     # The env, not the wrapper, owns IK in this mode.
-    assert sm_env._controller().last_ik_pose is None, (
+    assert sm_env._get_controller().last_ik_pose is None, (
         "delta_pose mode must not call compute_ik in the wrapper"
     )
     print("[ok] delta_pose -> normalized EE increments, wrapper skips IK")
@@ -188,9 +197,56 @@ def main():
     act = info["intervene_action"]
     assert act.shape == (7,), f"intervene action must be 7-D, got {act.shape}"
     # The controller saw an IK request whose target advanced +x from 0.3.
-    ik_pose = sm_joint._controller().last_ik_pose
+    ik_pose = sm_joint._get_controller().last_ik_pose
     assert ik_pose is not None and ik_pose[0] > 0.3, "IK target should move +x"
     print("[ok] joint mode -> IK -> 7-D absolute-joint intervene_action")
+
+    # ---- rotation_axes locks roll/pitch and keeps yaw + all translation ----
+    masked = UR5eSpacemouseIntervention(FakeUR5eEnv(), gripper_enabled=True)
+    assert masked.rotation_axes == "z", "default should lock roll/pitch"
+    masked.reset()
+    masked.last_intervene = time.time()
+    masked.expert = _TwistingExpert()
+    _, _, _, _, info = masked.step(policy_action)
+    act = info["intervene_action"]
+    assert np.allclose(act[3:5], 0.0), f"roll/pitch must be locked, got {act[3:5]}"
+    assert np.isclose(act[5], 1.0), f"yaw must stay live, got {act[5]}"
+
+    # Translation is never masked.
+    masked.expert = _MovingExpert()
+    masked.last_intervene = time.time()
+    _, _, _, _, info = masked.step(policy_action)
+    assert np.isclose(info["intervene_action"][0], 1.0), "translation must stay free"
+
+    # A locked-axis-only deflection must not latch an intervention: it would
+    # otherwise route a no-op teleop action over the policy for hold_s seconds.
+    class _RollOnlyExpert:
+        def get_action(self):
+            return np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), [0, 0]
+
+    idle_masked = UR5eSpacemouseIntervention(FakeUR5eEnv(), gripper_enabled=True)
+    idle_masked.reset()
+    idle_masked.expert = _RollOnlyExpert()
+    _, _, _, _, info = idle_masked.step(policy_action)
+    assert info["intervene_flag"] is False, "locked-axis input must not intervene"
+
+    # Opting back into full 6-DOF still works.
+    free = UR5eSpacemouseIntervention(
+        FakeUR5eEnv(), gripper_enabled=True, rotation_axes="xyz"
+    )
+    free.reset()
+    free.last_intervene = time.time()
+    free.expert = _TwistingExpert()
+    _, _, _, _, info = free.step(policy_action)
+    assert np.allclose(info["intervene_action"][3:6], 1.0), "xyz must free all axes"
+
+    try:
+        UR5eSpacemouseIntervention(FakeUR5eEnv(), rotation_axes="w")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("wrapper accepted rotation_axes='w'")
+    print("[ok] rotation_axes masks locked rotation axes, translation untouched")
 
     print("\nAll UR5e RLT Phase-1 wrapper-contract checks passed.")
 

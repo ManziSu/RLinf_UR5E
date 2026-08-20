@@ -72,6 +72,8 @@ class LeRobotDatasetWriter:
         extra_view_image_keys: dict[str, tuple[int, ...]] | None = None,
         has_intervene_flag: bool = True,
         has_segment_id: bool = False,
+        use_videos: bool = True,
+        video_backend: str | None = None,
     ) -> None:
         """
         Create a new LeRobot dataset.
@@ -99,6 +101,9 @@ class LeRobotDatasetWriter:
             has_segment_id: Whether to include per-frame ``segment_id``
                 (uint8, shape ``(1,)``) in auto-generated features. Used for
                 in-episode sub-task boundaries set by KeyboardStartEndWrapper.
+            use_videos: Whether to encode images as mp4 videos (True) or store
+                as individual PNG frames (False). Default True for mp4.
+            video_backend: Video encoding backend (currently unused in lerobot 0.1.0).
 
         """
 
@@ -144,9 +149,12 @@ class LeRobotDatasetWriter:
                     "shape": (1,),
                     "names": ["segment_id"],
                 }
+            # Use "video" dtype when use_videos=True so LeRobot encodes to mp4
+            camera_dtype = "video" if use_videos else "image"
+
             if has_image:
                 features["image"] = {
-                    "dtype": "image",
+                    "dtype": camera_dtype,
                     "shape": list(image_shape),
                     "names": ["height", "width", "channel"],
                 }
@@ -154,13 +162,14 @@ class LeRobotDatasetWriter:
                 if keys:
                     for key, shape in keys.items():
                         features[key] = {
-                            "dtype": "image",
+                            "dtype": camera_dtype,
                             "shape": list(shape),
                             "names": ["height", "width", "channel"],
                         }
 
         self.logger.info(
-            f"Creating LeRobot dataset: repo_id={repo_id}, robot_type={robot_type}, fps={fps}"
+            f"Creating LeRobot dataset: repo_id={repo_id}, robot_type={robot_type}, fps={fps}, "
+            f"use_videos={use_videos}"
         )
         self.dataset = LeRobotDataset.create(
             repo_id=repo_id,
@@ -169,6 +178,8 @@ class LeRobotDatasetWriter:
             features=features,
             image_writer_threads=image_writer_threads,
             image_writer_processes=image_writer_processes,
+            use_videos=use_videos,
+            video_backend=video_backend,
         )
 
     def add_episode(self, episode_data: list[dict[str, Any]]) -> None:

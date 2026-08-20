@@ -26,7 +26,16 @@ _logger = get_logger()
 class KeyboardListener:
     """Headless keyboard listener backed by Linux evdev input devices."""
 
-    REQUIRED_KEY_NAMES = ("KEY_A", "KEY_B", "KEY_C", "KEY_Q")
+    REQUIRED_KEY_NAMES = (
+        "KEY_A", "KEY_B", "KEY_C", "KEY_Q",  # Original pedal keys
+        "KEY_W", "KEY_S", "KEY_D", "KEY_E",  # TCP position control
+        "KEY_I", "KEY_K", "KEY_J", "KEY_L", "KEY_U", "KEY_O",  # TCP orientation control
+        "KEY_G",  # Gripper toggle
+        "KEY_V", "KEY_N",  # Recording control: V (start/abort), B (segment), N (success)
+        "KEY_X",  # Early exit from data collection (pressed twice to confirm)
+        "KEY_R",  # Home reset (pressed twice to confirm)
+        "KEY_F1", "KEY_F2", "KEY_F3", "KEY_ESC",  # Legacy pedal keys (kept for compatibility)
+    )
 
     def __init__(self):
         try:
@@ -45,6 +54,8 @@ class KeyboardListener:
         self.latest_data = {"key": None}
         # Edge-press queue so a sub-period tap isn't missed (get_key() only reports the held key).
         self._press_events: deque[str] = deque()
+        # Track all currently pressed keys for multi-key teleop
+        self._held_keys: set[str] = set()
         self.device = self._open_keyboard_device()
 
         self.listener = threading.Thread(
@@ -166,11 +177,13 @@ class KeyboardListener:
                         with self.state_lock:
                             self.latest_data["key"] = key
                             self._press_events.append(key)
+                            self._held_keys.add(key)
                     elif event.value == 2:
                         with self.state_lock:
                             self.latest_data["key"] = key
                     elif event.value == 0:
                         with self.state_lock:
+                            self._held_keys.discard(key)
                             if self.latest_data["key"] == key:
                                 self.latest_data["key"] = None
             except OSError as exc:
@@ -189,6 +202,7 @@ class KeyboardListener:
                 )
                 with self.state_lock:
                     self.latest_data["key"] = None
+                    self._held_keys.clear()
                 try:
                     self.device.close()
                 except Exception:
@@ -212,9 +226,14 @@ class KeyboardListener:
 
         if key_name.startswith("KEY_"):
             normalized_key = key_name.removeprefix("KEY_").lower()
+            # Single letter keys: a-z
             if len(normalized_key) == 1:
                 return normalized_key
-            return f"Key.{normalized_key}"
+            # Function keys: f1-f12
+            if normalized_key.startswith("f") and normalized_key[1:].isdigit():
+                return normalized_key
+            # Special keys: esc, etc.
+            return normalized_key
         return key_name.lower()
 
     def get_key(self) -> str | None:
@@ -237,3 +256,12 @@ class KeyboardListener:
             pressed = list(self._press_events)
             self._press_events.clear()
             return pressed
+
+    def get_held_keys(self) -> set[str]:
+        """Return the set of all currently held keys.
+
+        Thread-safe. Use this for continuous teleop control that needs to
+        detect multiple simultaneous key presses.
+        """
+        with self.state_lock:
+            return self._held_keys.copy()

@@ -125,6 +125,7 @@ env:
     spacemouse:
       pos_scale: 0.01   # metres/step; tune for peg-insertion finesse
       rot_scale: 0.02   # radians/step
+      rotation_axes: z  # yaw only; roll/pitch locked. "xyz" for full 6-DOF
     override_cfg:
       is_dummy: False
       use_dense_reward: False
@@ -150,6 +151,7 @@ env:
     spacemouse:
       pos_scale: 0.01
       rot_scale: 0.02
+      rotation_axes: z  # yaw only; roll/pitch locked. "xyz" for full 6-DOF
     override_cfg:
       is_dummy: False
       use_dense_reward: False
@@ -192,18 +194,23 @@ rollout:
 
     openpi_data:
       # Must match Stage1's repo_id and the repo_id used for norm_stats computation.
+      # The actual LeRobot dataset is at logs/collect_data/<timestamp>/collected_data/rank_0/id_0/
       repo_id: "ur5e_peg_insertion_rlt_stage1"
       # Explicit norm_stats path so Stage2 never reads stale stats from a
       # mismatched checkpoint.
       norm_stats_path: "/path/to/assets/ur5e_peg_insertion_rlt_stage1/norm_stats.json"
 
     openpi:
-      config_name: "pi05_franka_state"  # matches Stage1; change if you added pi05_ur5e_state
-      num_images_in_input: 1            # 1 wrist_0 camera; set 2 if extra_view connected
+      config_name: "pi05_ur5e_state"  # uses UR5eJointDataConfig with rot6d + 3-camera mapping
+      num_images_in_input: 3          # 3 Basler cameras (base + 2 extra_view)
       action_chunk: ${actor.model.ref_num_action_chunks}
       num_steps: 4
-      # state_indices: [] keeps the full raw UR5e state (25D) as Stage2 proprio.
-      # To use a 19D subset matching Franka layout, set e.g. [0,13,14,15,16,17,18,19,20,21,22,23,24].
+      # state_indices selects which raw env-state channels become Stage2 proprio.
+      # [] means "pass the raw 19-D state through unchanged":
+      #   [gripper(1), tcp_force(6), tcp_pose xyz(3) + rotvec(3), tcp_velocity(6)]
+      # This is independent of the pi0.5 state pipeline, which separately maps
+      # 19-D -> 22-D (rot6d) -> 14-D (UR5eStateSelect) for the VLA's own input.
+      # Stage2's proprio_dim below must match whatever this yields.
       state_indices: []
       noise_method: "flow_noise"
       noise_params: [0.16, 0.12, 200]
@@ -238,9 +245,10 @@ actor:
     is_lora: False
 
     z_dim: 2048           # RLT token dim (must match Stage1 rlt_embed_dim)
-    # UR5e: proprio = full raw state (25D) from RealWorldEnv._wrap_obs sorted concat.
-    # If you used state_indices above to select a subset, set proprio_dim to len(state_indices).
-    proprio_dim: 25       # <-- 25 for UR5e (was 19 for Franka)
+    # UR5e: proprio = raw state from RealWorldEnv._wrap_obs sorted concat, which
+    # is 19-D [gripper(1) + tcp_force(6) + tcp_pose(6) + tcp_velocity(6)].
+    # If you set state_indices above to select a subset, use len(state_indices).
+    proprio_dim: 19       # <-- 19 for UR5e (matches state_indices: [])
     action_dim: 7         # 6 joints + gripper
     num_action_chunks: 10
     # ref_num_action_chunks MUST equal Stage1's num_action_chunks (action_horizon).

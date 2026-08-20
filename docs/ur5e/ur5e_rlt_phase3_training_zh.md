@@ -248,7 +248,7 @@ bash run_embodiment.sh realworld_rlt_stage2_ac_mlp_ur5e
 
 ## 参考文档
 
-- [阶段 2:数据采集 + 归一化统计](ur5e_rlt_phase2_data_collection_zh.md)
+- [阶段 2:数据采集快速上手](UR5E_DATA_COLLECTION.md)、[SpaceMouse 采集设置](SPACEMOUSE_SETUP.md)
 - [阶段 1:RLT wrapper 接入 UR5e](完成,代码已 merge)
 - [原 Franka RLT 配置](examples/embodiment/config/realworld_rlt_stage2_ac_mlp.yaml)
 - [原 Franka Stage1 配置](examples/sft/config/realworld_rlt_stage1_sft_openpi_pi05.yaml)

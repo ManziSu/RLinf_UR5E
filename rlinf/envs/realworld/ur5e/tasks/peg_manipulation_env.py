@@ -18,21 +18,21 @@ from ..ur5e_env import UR5eEnv, UR5eRobotConfig
 
 
 @dataclass
-class UR5ePegInsertionConfig(UR5eRobotConfig):
-    """Task config for UR5e peg insertion.
+class UR5ePegManipulationConfig(UR5eRobotConfig):
+    """Task config for UR5e peg manipulation.
 
     Adds only task-specific defaults on top of :class:`UR5eRobotConfig`; every
     hardware/control field is inherited unchanged.
     """
 
-    task_description: str = "ur5e peg insertion"
+    task_description: str = "ur5e peg manipulation"
 
     #: Whether to open the gripper on reset to release the peg before homing.
     release_peg_on_reset: bool = True
 
 
-class UR5ePegInsertionEnv(UR5eEnv):
-    """UR5e peg-insertion task.
+class UR5ePegManipulationEnv(UR5eEnv):
+    """UR5e peg-manipulation task.
 
     Differs from the generic :class:`UR5eEnv` only in the reset behaviour: the
     peg must be released before the arm homes, otherwise a still-grasped peg is
@@ -40,7 +40,7 @@ class UR5ePegInsertionEnv(UR5eEnv):
     and reward logic is inherited.
     """
 
-    CONFIG_CLS: type[UR5eRobotConfig] = UR5ePegInsertionConfig
+    CONFIG_CLS: type[UR5eRobotConfig] = UR5ePegManipulationConfig
 
     def go_to_rest(self, joint_reset: bool = False):
         # Release the peg before homing so it stays in the hole and does not

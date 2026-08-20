@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,23 @@ def _ensure_list(value: object) -> list:
     return value if isinstance(value, list) else [value]
 
 
+def _get_video_keys(info: dict) -> list[str]:
+    """Extract all feature keys with dtype='video' from info.json.
+
+    Args:
+        info: Parsed info.json content.
+
+    Returns:
+        List of feature keys that are video type (e.g., ['image', 'extra_view_image-0']).
+    """
+    video_keys = []
+    features = info.get("features", {})
+    for key, spec in features.items():
+        if spec.get("dtype") == "video":
+            video_keys.append(key)
+    return video_keys
+
+
 def merge_lerobot_datasets(
     source_dirs: list[str | Path],
     output_dir: str | Path,
@@ -272,12 +290,19 @@ def merge_lerobot_datasets(
     (output_path / "meta").mkdir(exist_ok=True)
     (output_path / "data" / "chunk-000").mkdir(parents=True, exist_ok=True)
 
+    # Identify video features from the reference dataset
+    video_keys = _get_video_keys(reference_info) if reference_info else []
+    if video_keys:
+        print(f"[merge] Detected {len(video_keys)} video feature(s): {video_keys}")
+        (output_path / "videos" / "chunk-000").mkdir(parents=True, exist_ok=True)
+
     # ------------------------------------------------------------------
-    # 4. Re-index and write parquet files
+    # 4. Re-index and write parquet files + videos
     # ------------------------------------------------------------------
     global_frame_index = 0
     merged_episode_metas: list[dict] = []
     merged_episode_stats: list[dict] = []
+    total_videos_copied = 0
 
     for new_ep_idx, (ds_path, ep_meta, parquet_path) in enumerate(all_episodes):
         table = pq.read_table(parquet_path)
@@ -309,6 +334,32 @@ def merge_lerobot_datasets(
             new_schema = new_table.schema.with_metadata(table.schema.metadata)
             new_table = new_table.cast(new_schema)
         pq.write_table(new_table, out_parquet)
+
+        # Copy video files if present
+        if video_keys:
+            # Find source dataset's info to get chunks_size
+            source_info_path = ds_path / "meta" / "info.json"
+            with open(source_info_path) as f:
+                source_info = json.load(f)
+            source_chunks_size = source_info.get("chunks_size", 1000)
+            old_chunk_idx = old_ep_idx // source_chunks_size
+
+            for video_key in video_keys:
+                src_video = (
+                    ds_path
+                    / "videos"
+                    / f"chunk-{old_chunk_idx:03d}"
+                    / video_key
+                    / f"episode_{old_ep_idx:06d}.mp4"
+                )
+                if src_video.exists():
+                    dst_video_dir = (
+                        output_path / "videos" / f"chunk-{chunk_idx:03d}" / video_key
+                    )
+                    dst_video_dir.mkdir(parents=True, exist_ok=True)
+                    dst_video = dst_video_dir / f"episode_{new_ep_idx:06d}.mp4"
+                    shutil.copy2(src_video, dst_video)
+                    total_videos_copied += 1
 
         merged_episode_metas.append(
             {
@@ -353,15 +404,18 @@ def merge_lerobot_datasets(
             "total_episodes": total_episodes,
             "total_frames": global_frame_index,
             "total_tasks": len(global_tasks),
-            "total_videos": 0,
+            "total_videos": total_videos_copied,
             "total_chunks": max(1, total_chunks),
             "chunks_size": output_chunks_size,
             "splits": {"train": f"0:{total_episodes}"},
             "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
         }
     )
-    # Remove video_path if no videos were written
-    info_out.pop("video_path", None)
+    # Keep video_path if we actually copied videos
+    if total_videos_copied > 0:
+        info_out["video_path"] = "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+    else:
+        info_out.pop("video_path", None)
 
     with open(output_path / "meta" / "info.json", "w") as f:
         json.dump(info_out, f, indent=4)
@@ -385,8 +439,8 @@ def merge_lerobot_datasets(
         print("[merge] No episodes_stats.jsonl found in source datasets; skipping.")
 
     print(
-        f"[merge] Done: {total_episodes} episodes, {global_frame_index} frames "
-        f"→ {output_path}"
+        f"[merge] Done: {total_episodes} episodes, {global_frame_index} frames, "
+        f"{total_videos_copied} videos → {output_path}"
     )
     return total_episodes
 

@@ -481,19 +481,27 @@ class CollectEpisode(gym.Wrapper):
         self, buf: dict, env_idx: int, is_success: bool
     ) -> Optional[list[dict[str, Any]]]:
         """Convert a raw episode buffer into a list of per-step frame dicts.
+
         Produces the format expected by ``LeRobotDatasetWriter.add_episode``:
         a ``list[dict]`` where every dict represents one step and carries the
         fields ``image``, ``state``, ``actions``, ``task``, ``is_success``,
         ``done``, ``intervene_flag``, and optionally ``wrist_image`` /
         ``extra_view_image``.
+
+        For UR5e robots with ``action_mode: delta_pose``, the episode is cleaned
+        via ``clean_ur5e_episode`` to repair the stateful gripper channel and
+        trim idle boundary frames before normalization stats are computed.
+
         The observations list contains one extra entry prepended at reset time,
         so it is aligned to the actions list by taking the leading N entries.
         Steps where any required field (image, state, action) is missing are
         silently skipped.
+
         Args:
             buf: Raw episode buffer produced by ``_new_buffer``.
             env_idx: Index of the parallel environment this buffer belongs to.
             is_success: Whether the episode was successful.
+
         Returns:
             A list of per-step frame dicts, or ``None`` if no valid frames
             could be extracted.
@@ -540,7 +548,7 @@ class CollectEpisode(gym.Wrapper):
             intervene_flag = self._intervene_flag_from_info(info_with_intervene)
             seg_id = int(seg_ids[i]) if i < len(seg_ids) else 0
             frame: dict[str, Any] = {
-                "state": np.asarray(state).astype(np.float32),
+                "state": self._transform_state_for_storage(state),
                 "actions": np.asarray(np_action).astype(np.float32).flatten(),
                 "task": task_desc,
                 "is_success": np.array([is_success], dtype=bool),
@@ -565,7 +573,21 @@ class CollectEpisode(gym.Wrapper):
             return None
         end = first_term_step if first_term_step is not None else len(steps)
         steps = steps[:end]
+        if not steps:
+            return None
         steps[-1]["done"] = np.array([True], dtype=bool)
+
+        # Apply UR5e-specific cleaning: forward-fill the stateful gripper
+        # channel and trim the idle boundary frames bracketing the episode.
+        if self.robot_type == "ur5e":
+            steps = self._clean_ur5e_episode(steps)
+            if not steps:
+                self.logger.warning(
+                    f"UR5e episode (env {env_idx}) was fully trimmed; "
+                    "no frames survived cleaning."
+                )
+                return None
+
         return steps
 
     def _ensure_lerobot_writer(self, ep_data: dict):
@@ -597,6 +619,82 @@ class CollectEpisode(gym.Wrapper):
             )
             self._next_shard_id = shard_id + 1
         return self._lerobot_writer
+
+    def _clean_ur5e_episode(
+        self, steps: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Apply UR5e-specific episode cleaning.
+
+        Repairs two defects in raw teleop recordings that cannot be fixed by
+        per-sample transforms:
+
+        1. **Stateful gripper channel**: The env treats ``|cmd| < threshold`` as
+           "hold", so recorded ``0.0`` means different things at different times.
+           :func:`forward_fill_gripper` rewrites it into an explicit open/close
+           command at every frame so the policy sees a function of the scene.
+
+        2. **Idle boundary frames**: The teleop collect loop steps with a zero
+           action before the operator takes over and after they let go, teaching
+           the policy to idle at exactly the wrong moments.
+           :func:`trim_idle_boundary` drops those bracketing frames.
+
+        State channels are left alone: noise-only channels are dropped inside
+        the dataset transform chain (``UR5eStateSelect``) so training and
+        inference stay in sync, rather than filtered here where only recorded
+        data would change.
+
+        Args:
+            steps: Per-frame dicts for one episode, each with ``"actions"``,
+                ``"state"``, and optionally ``"intervene_flag"``.
+
+        Returns:
+            The cleaned episode. May be empty if nothing survived trimming.
+        """
+        from rlinf.data.postprocess import clean_ur5e_episode
+
+        return clean_ur5e_episode(
+            steps,
+            threshold=0.5,
+            require_intervene=True,
+            motion_eps=1e-6,
+        )
+
+    def _transform_state_for_storage(self, state: np.ndarray) -> np.ndarray:
+        """Apply the same state transform the training pipeline uses.
+
+        For UR5e: rot6d encoding (19→22) then channel selection (22→14),
+        dropping the noise-only force/torque and locked angular velocity channels.
+        For other robots: identity (preserve the original state).
+
+        This makes the stored state match what the model sees during training,
+        at the cost of losing the raw sensor channels permanently. The transform
+        reuses the exact same :class:`UR5eStateRot6d` and :class:`UR5eStateSelect`
+        classes the dataloader runs, so the two pipelines cannot diverge.
+
+        Args:
+            state: Raw state vector from the env (19-D for UR5e).
+
+        Returns:
+            Transformed state ready for storage (14-D for UR5e, unchanged otherwise).
+        """
+        if self.robot_type != "ur5e":
+            return np.asarray(state).astype(np.float32)
+
+        from rlinf.models.embodiment.openpi.dataconfig.ur5e_dataconfig import (
+            UR5eStateRot6d,
+            UR5eStateSelect,
+        )
+
+        # Lazy-initialize the transform chain (shared across all frames).
+        if not hasattr(self, "_ur5e_state_transforms"):
+            self._ur5e_state_transforms = [UR5eStateRot6d(), UR5eStateSelect()]
+
+        # Transform chain expects dict with "observation/state" key.
+        data = {"observation/state": np.asarray(state).astype(np.float32)}
+        for t in self._ur5e_state_transforms:
+            data = t(data)
+
+        return data["observation/state"]
 
     @staticmethod
     def _collect_image_keys(

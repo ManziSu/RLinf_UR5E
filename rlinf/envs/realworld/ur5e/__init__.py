@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from . import tasks
-from .tasks import UR5ePegInsertionConfig, UR5ePegInsertionEnv
+from .tasks import UR5ePegManipulationConfig, UR5ePegManipulationEnv
 from .ur5e_env import UR5eEnv, UR5eRobotConfig
 from .ur5e_robot_state import UR5eRobotState
 
@@ -21,7 +21,7 @@ __all__ = [
     "UR5eEnv",
     "UR5eRobotConfig",
     "UR5eRobotState",
-    "UR5ePegInsertionConfig",
-    "UR5ePegInsertionEnv",
+    "UR5ePegManipulationConfig",
+    "UR5ePegManipulationEnv",
     "tasks",
 ]

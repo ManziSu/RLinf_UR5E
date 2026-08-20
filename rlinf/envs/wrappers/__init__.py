@@ -14,6 +14,7 @@
 
 from rlinf.envs.wrappers.collect_episode import CollectEpisode
 from rlinf.envs.wrappers.insert_delay import InsertDelay
+from rlinf.envs.wrappers.record_episode_video import RecordEpisodeVideo
 from rlinf.envs.wrappers.record_video import RecordVideo
 
-__all__ = ["CollectEpisode", "InsertDelay", "RecordVideo"]
+__all__ = ["CollectEpisode", "InsertDelay", "RecordEpisodeVideo", "RecordVideo"]

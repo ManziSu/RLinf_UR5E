@@ -198,16 +198,25 @@ class RealWorldEnv(gym.Env):
         # TODO: handle partial reset
         raw_obs, infos = self.env.reset(seed=seed, options=options)
 
-        extracted_obs = self._wrap_obs(raw_obs)
+        # Check if any wrapper provided a dynamic task description
+        dynamic_task = None
+        if isinstance(infos, dict) and "dynamic_task_description" in infos:
+            dynamic_task = infos["dynamic_task_description"]
+            # Handle single env case - convert to list
+            if isinstance(dynamic_task, str):
+                dynamic_task = [dynamic_task] * self.num_envs
+
+        extracted_obs = self._wrap_obs(raw_obs, dynamic_task_descriptions=dynamic_task)
         if env_idx is not None:
             self._reset_metrics(env_idx)
         else:
             self._reset_metrics()
         return extracted_obs, infos
 
-    def _wrap_obs(self, raw_obs):
+    def _wrap_obs(self, raw_obs, dynamic_task_descriptions=None):
         """
         raw_obs: Dict of list
+        dynamic_task_descriptions: Optional list of task descriptions to override defaults
         """
         obs = {}
 
@@ -228,7 +237,11 @@ class RealWorldEnv(gym.Env):
             obs["extra_view_images"] = np.stack(list(raw_images.values()), axis=1)
 
         obs = to_tensor(obs)
-        obs["task_descriptions"] = self.task_descriptions
+        # Use dynamic task descriptions if provided, otherwise use static ones
+        obs["task_descriptions"] = (
+            dynamic_task_descriptions if dynamic_task_descriptions is not None
+            else self.task_descriptions
+        )
         return obs
 
     def step(self, actions=None, auto_reset=True):
@@ -237,6 +250,15 @@ class RealWorldEnv(gym.Env):
 
         self._elapsed_steps += 1
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
+
+        # Check if any wrapper provided a dynamic task description
+        dynamic_task = None
+        if isinstance(infos, dict) and "dynamic_task_description" in infos:
+            dynamic_task = infos["dynamic_task_description"]
+            # Handle single env case - convert to list
+            if isinstance(dynamic_task, str):
+                dynamic_task = [dynamic_task] * self.num_envs
+
         # max_episode_steps: null → external wrapper owns episode end.
         if self.cfg.max_episode_steps is None:
             timeout_truncations = np.zeros_like(truncations, dtype=bool)
@@ -245,7 +267,7 @@ class RealWorldEnv(gym.Env):
         if not self.manual_episode_control_only:
             truncations = timeout_truncations
 
-        obs = self._wrap_obs(raw_obs)
+        obs = self._wrap_obs(raw_obs, dynamic_task_descriptions=dynamic_task)
         step_reward = self._calc_step_reward(_reward)
         success_current_step = np.isclose(step_reward, 1.0)
         intervene_flag = np.zeros(self.num_envs, dtype=bool)
@@ -412,3 +434,8 @@ class RealWorldEnv(gym.Env):
         self.reset_state_ids = reset_state_ids.repeat_interleave(
             repeats=self.group_size
         )
+
+    def close(self):
+        """Close the environment and cleanup all resources."""
+        if hasattr(self, "env") and self.env is not None:
+            self.env.close()

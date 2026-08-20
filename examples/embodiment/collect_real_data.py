@@ -49,6 +49,39 @@ class DataCollector(Worker):
         )
 
         dc_cfg = cfg.env.eval.get("data_collection")
+
+        # Video goes on first so it sits *inside* CollectEpisode: both read the
+        # same per-step info, so a clip and its trajectory start and stop on the
+        # same frame.
+        vid_cfg = cfg.env.eval.get("episode_video")
+        self._video_save_dir = None
+        if vid_cfg and vid_cfg.get("enabled", False):
+            from rlinf.envs.wrappers import RecordEpisodeVideo
+
+            self._video_save_dir = vid_cfg.save_dir
+            dc_fps = dc_cfg.get("fps", 10) if dc_cfg else 10
+
+            # Extract camera_names and main_image_key from env config to preserve
+            # original camera identifiers in video filenames.
+            camera_names = None
+            main_image_key = None
+            if hasattr(cfg.env.eval, "override_cfg"):
+                override = cfg.env.eval.override_cfg
+                camera_names = getattr(override, "camera_names", None)
+                main_image_key = getattr(override, "main_image_key", None)
+
+            self.env = RecordEpisodeVideo(
+                self.env,
+                save_dir=vid_cfg.save_dir,
+                fps=vid_cfg.get("fps", dc_fps),
+                only_success=vid_cfg.get("only_success", True),
+                bgr_to_rgb=vid_cfg.get("bgr_to_rgb", True),
+                resume=bool(vid_cfg.get("resume", True)),
+                camera_names=camera_names,
+                main_image_key=main_image_key,
+            )
+            self.log_info(f"[video] recording episodes to: {vid_cfg.save_dir}")
+
         if dc_cfg and getattr(dc_cfg, "enabled", False):
             from rlinf.envs.wrappers import CollectEpisode
 
@@ -76,20 +109,60 @@ class DataCollector(Worker):
         # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
         self.action_dim = int(self.env.action_space.shape[-1])
 
-        buffer_path = os.path.join(self.cfg.runner.logger.log_path, "demos")
-        self.log_info(f"Initializing ReplayBuffer at: {buffer_path}")
+        # The ``.pt`` replay buffer duplicates every frame already written by the
+        # CollectEpisode wrapper, so runs that only consume the wrapper's output
+        # (e.g. LeRobot datasets for SFT) can skip it and save the disk.
+        self.save_pt_trajectories = bool(
+            self.cfg.runner.get("save_pt_trajectories", True)
+        )
+        if self.save_pt_trajectories:
+            buffer_path = os.path.join(self.cfg.runner.logger.log_path, "demos")
+            self.log_info(f"Initializing ReplayBuffer at: {buffer_path}")
 
-        self.buffer = TrajectoryReplayBuffer(
-            seed=self.cfg.seed if hasattr(self.cfg, "seed") else 1234,
-            enable_cache=False,
-            auto_save=True,
-            auto_save_path=buffer_path,
-            trajectory_format="pt",
+            self.buffer = TrajectoryReplayBuffer(
+                seed=self.cfg.seed if hasattr(self.cfg, "seed") else 1234,
+                enable_cache=False,
+                auto_save=True,
+                auto_save_path=buffer_path,
+                trajectory_format="pt",
+            )
+        else:
+            self.buffer = None
+            self.log_info(
+                "save_pt_trajectories=False: skipping the .pt replay buffer; "
+                "episodes are written only by the data_collection wrapper."
+            )
+
+        # Where the wrapper writes, for the completion message when the .pt
+        # buffer is the disabled path.
+        self._wrapper_save_dir = (
+            dc_cfg.save_dir if dc_cfg and getattr(dc_cfg, "enabled", False) else None
         )
 
         # Outer rate limiter for envs that don't self-pace (e.g. direct-stream).
         fps = dc_cfg.get("fps") if dc_cfg else None
         self._target_step_period = 1.0 / float(fps) if fps else None
+
+    @classmethod
+    def _flag_from_info(cls, info, key: str) -> bool:
+        """Read a per-env bool flag out of ``info`` (scalar, list, or tensor).
+
+        On an auto-reset step the wrapper flags live under ``final_info``, so
+        fall back to that rather than silently reporting False.
+        """
+        if key not in info:
+            final_info = info.get("final_info") if isinstance(info, dict) else None
+            if isinstance(final_info, dict):
+                return cls._flag_from_info(final_info, key)
+            return False
+        val = info[key]
+        if isinstance(val, torch.Tensor):
+            return bool(val.any().item())
+        if isinstance(val, np.ndarray):
+            return bool(val.any())
+        if isinstance(val, (list, tuple)):
+            return any(bool(v) for v in val)
+        return bool(val)
 
     def _process_obs(self, obs):
         """Reshape env obs into the dict EmbodiedTrajectoryBuilder expects."""
@@ -98,6 +171,16 @@ class DataCollector(Worker):
 
         ret_obs = {}
         for key, val in obs.items():
+            # Handle string fields, lists, and numpy arrays containing strings
+            if isinstance(val, (str, list)):
+                ret_obs[key] = val
+                continue
+
+            # Handle numpy arrays that contain objects (strings)
+            if isinstance(val, np.ndarray) and val.dtype == np.object_:
+                ret_obs[key] = val  # Keep as is, don't convert to tensor
+                continue
+
             if isinstance(val, np.ndarray):
                 val = torch.from_numpy(val)
             val = val.cpu()
@@ -138,6 +221,30 @@ class DataCollector(Worker):
             kb_phase = info["keyboard_phase"][0] if "keyboard_phase" in info else None
             if kb_event:
                 self.log_info(f"[keyboard] {kb_event}")
+
+            # 'x' twice in the keyboard wrapper: stop after this step, keeping
+            # every episode already written.
+            exit_requested = self._flag_from_info(info, "exit_requested")
+
+            # 'r' twice in the keyboard wrapper: reset arm to home pose.
+            home_reset_requested = self._flag_from_info(info, "home_reset_requested")
+            if home_reset_requested:
+                self.log_info("🏠 执行home姿态重置...")
+                # Note: The wrapper auto-clears _home_reset_confirmed after setting
+                # info["home_reset_requested"], so this only triggers once per double-tap.
+
+                # Trigger a full environment reset (same as episode end)
+                # This will call UR5eEnv.reset() -> go_to_rest() in the remote process
+                try:
+                    obs, _ = self.env.reset()
+                    current_obs_processed = self._process_obs(obs)
+                    # Rebuild rollout since we're at a new starting point
+                    current_rollout = EmbodiedTrajectoryBuilder(
+                        max_episode_length=self.cfg.env.eval.max_episode_steps,
+                    )
+                    self.log_info("✅ 机械臂已重置到home姿态")
+                except Exception as e:
+                    self.log_info(f"❌ home重置失败: {e}")
 
             if "intervene_action" in info:
                 action = info["intervene_action"]
@@ -206,11 +313,12 @@ class DataCollector(Worker):
                         f"Total: {success_cnt}/{self.num_data_episodes}"
                     )
 
-                    trajectory = current_rollout.to_trajectory()
-                    trajectory.intervene_flags = torch.ones_like(
-                        trajectory.intervene_flags
-                    )
-                    self.buffer.add_trajectories([trajectory])
+                    if self.buffer is not None:
+                        trajectory = current_rollout.to_trajectory()
+                        trajectory.intervene_flags = torch.ones_like(
+                            trajectory.intervene_flags
+                        )
+                        self.buffer.add_trajectories([trajectory])
 
                     progress_bar.update(1)
                 else:
@@ -220,13 +328,27 @@ class DataCollector(Worker):
                     )
 
                 reset_options = None
-                if success_cnt >= self.num_data_episodes:
+                if exit_requested or success_cnt >= self.num_data_episodes:
                     reset_options = {"skip_wait_for_start": True}
                 obs, _ = self.env.reset(options=reset_options)
                 current_obs_processed = self._process_obs(obs)
                 current_rollout = EmbodiedTrajectoryBuilder(
                     max_episode_length=self.cfg.env.eval.max_episode_steps,
                 )
+
+            if exit_requested:
+                # An episode still in the 'rec' phase never reached its 'n' end,
+                # so it is dropped here exactly as an abort would drop it.
+                if not done and kb_phase == "rec":
+                    self.log_info(
+                        "Early exit: discarding the in-progress recording "
+                        "(it was never ended with 'n')."
+                    )
+                self.log_info(
+                    f"Early exit requested via keyboard. Collected "
+                    f"{success_cnt}/{self.num_data_episodes} episodes."
+                )
+                break
 
             # Pin loop period; on ``done`` env.reset usually exceeds it → sleep_for≤0 no-ops.
             if self._target_step_period is not None:
@@ -235,10 +357,22 @@ class DataCollector(Worker):
                 if sleep_for > 0:
                     time.sleep(sleep_for)
 
-        self.buffer.close()
-        self.log_info(
-            f"Finished. Demos saved in: {os.path.join(self.cfg.runner.logger.log_path, 'demos')}"
-        )
+        if self.buffer is not None:
+            self.buffer.close()
+            self.log_info(
+                f"Finished. Demos saved in: {os.path.join(self.cfg.runner.logger.log_path, 'demos')}"
+            )
+        else:
+            self.log_info(
+                f"Finished. Episodes saved in: {self._wrapper_save_dir}"
+                if self._wrapper_save_dir
+                else "Finished, but nothing was written: both the .pt buffer and "
+                "the data_collection wrapper are disabled."
+            )
+        if self._video_save_dir:
+            self.log_info(f"Episode videos saved in: {self._video_save_dir}")
+        # Closing flushes the last MP4 and the lerobot writer, so it must happen
+        # after the messages above are already out.
         self.env.close()
 
 

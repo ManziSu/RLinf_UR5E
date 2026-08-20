@@ -37,6 +37,12 @@ from rlinf.envs.realworld.common.wrappers.keyboard_rlt_policy_switch_wrapper imp
 from rlinf.envs.realworld.common.wrappers.keyboard_start_end_wrapper import (
     KeyboardStartEndWrapper,
 )
+from rlinf.envs.realworld.common.wrappers.keyboard_start_end_with_port_selection import (
+    KeyboardStartEndWithPortSelection,
+)
+from rlinf.envs.realworld.common.wrappers.keyboard_tcp_intervention import (
+    KeyboardTCPIntervention,
+)
 from rlinf.envs.realworld.common.wrappers.pico_intervention import (
     DualFrankaTcpPicoIntervention,
     PicoIntervention,
@@ -51,6 +57,9 @@ from rlinf.envs.realworld.common.wrappers.spacemouse_intervention import (
 )
 from rlinf.envs.realworld.common.wrappers.ur5e_spacemouse_intervention import (
     UR5eSpacemouseIntervention,
+)
+from rlinf.envs.realworld.common.wrappers.spacemouse_with_keyboard_start_end import (
+    SpacemouseWithKeyboardStartEnd,
 )
 
 
@@ -80,7 +89,7 @@ def _validate_teleop_mode(**modes: bool) -> None:
         )
 
 
-def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str]) -> gym.Env:
+def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str], enable_port_selection: bool = False) -> gym.Env:
     config = env.get_wrapper_attr("config")
     if config.is_dummy or not mode:
         return env
@@ -89,7 +98,19 @@ def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str]) -> gym.Env:
     if mode == "single_stage":
         return KeyboardRewardDoneWrapper(env)
     if mode == "start_end":
+        if enable_port_selection:
+            return KeyboardStartEndWithPortSelection(env, enable_port_selection=True)
         return KeyboardStartEndWrapper(env)
+    if mode == "start_end_spacemouse":
+        # UR5e-only: apply_ur5e_wrappers builds the combined SpaceMouse +
+        # start/end wrapper itself and returns before reaching here. Any other
+        # robot arriving with this mode would otherwise get no recording control
+        # at all, and collection would hang waiting for a 'v' that never lands.
+        raise ValueError(
+            "keyboard_reward_wrapper='start_end_spacemouse' is only supported "
+            "for the UR5e wrapper stack (apply_ur5e_wrappers). Use "
+            "'start_end' plus the robot's own teleop wrapper instead."
+        )
     if mode == "eval_control":
         return KeyboardEvalControlWrapper(env)
     if mode == "rlt_policy_switch":
@@ -224,7 +245,7 @@ def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
     likewise skipped so the full 7-D action reaches the robot.
 
     The stack applies only:
-      * the SpaceMouse teleop intervention wrapper, which supplies the
+      * the SpaceMouse or keyboard teleop intervention wrapper, which supplies the
         ``intervene_action`` / ``intervene_flag`` infos used for BC targets
         (GELLO is not supported here -- see below); and
       * the keyboard wrapper selected by ``keyboard_reward_wrapper``:
@@ -236,8 +257,41 @@ def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
     config = env.get_wrapper_attr("config")
 
     use_spacemouse = cfg.get("use_spacemouse", False)
+    use_keyboard = cfg.get("use_keyboard", False)
     use_gello = cfg.get("use_gello", False)
-    _validate_teleop_mode(use_spacemouse=use_spacemouse, use_gello=use_gello)
+    keyboard_reward_wrapper = cfg.get("keyboard_reward_wrapper", None)
+
+    # Special case: SpaceMouse + keyboard start/end combo mode
+    if keyboard_reward_wrapper == "start_end_spacemouse":
+        if not use_spacemouse:
+            raise ValueError(
+                "keyboard_reward_wrapper='start_end_spacemouse' requires "
+                "use_spacemouse=True. Set use_spacemouse: true in your config."
+            )
+        if use_keyboard:
+            raise ValueError(
+                "keyboard_reward_wrapper='start_end_spacemouse' conflicts with "
+                "use_keyboard=True. Set use_keyboard: false (SpaceMouse handles motion)."
+            )
+        # Apply the combined wrapper that handles both SpaceMouse control and
+        # keyboard start/end/port selection
+        if not config.is_dummy:
+            sm_cfg = dict(cfg.get("spacemouse", {}))
+            enable_port_selection = cfg.get("enable_port_selection", False)
+            env = SpacemouseWithKeyboardStartEnd(
+                env,
+                gripper_enabled=True,
+                enable_port_selection=enable_port_selection,
+                **sm_cfg
+            )
+        return env
+
+    # Standard teleop modes (original behavior)
+    _validate_teleop_mode(
+        use_spacemouse=use_spacemouse,
+        use_keyboard=use_keyboard,
+        use_gello=use_gello,
+    )
 
     if not config.is_dummy and use_spacemouse:
         # UR5e-specific wrapper rather than the base SpacemouseIntervention: it
@@ -245,6 +299,11 @@ def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
         # still does IK itself under action_mode="joint").
         sm_cfg = dict(cfg.get("spacemouse", {}))
         env = UR5eSpacemouseIntervention(env, gripper_enabled=True, **sm_cfg)
+
+    if not config.is_dummy and use_keyboard:
+        # Keyboard teleoperation: WASDQE for position, IJKLUO for orientation
+        kb_cfg = dict(cfg.get("keyboard", {}))
+        env = KeyboardTCPIntervention(env, **kb_cfg)
 
     if not config.is_dummy and use_gello:
         # GelloIntervention reads a 7-D quaternion TCP pose and a 3-entry
@@ -254,8 +313,12 @@ def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
         raise NotImplementedError(
             "use_gello=True is not supported for UR5e: GelloIntervention "
             "assumes a quaternion TCP pose and Franka-style action_scale. "
-            "Use use_spacemouse=True for UR5e teleop."
+            "Use use_spacemouse=True or use_keyboard=True for UR5e teleop."
         )
 
-    env = _apply_keyboard_wrapper(env, cfg.get("keyboard_reward_wrapper", None))
+    env = _apply_keyboard_wrapper(
+        env,
+        keyboard_reward_wrapper,
+        enable_port_selection=cfg.get("enable_port_selection", False)
+    )
     return env

@@ -137,7 +137,10 @@ gim_arm = [
     "imageio[ffmpeg]",
 ]
 ur5e = [
-    "numpy",
+    # Pinned below 2.0 like the franka extra: pypylon and the ur-rtde wheels are
+    # built against the NumPy 1.x ABI, and lerobot's transitive deps would
+    # otherwise pull NumPy 2.x and break the camera and robot drivers.
+    "numpy<2",
     "scipy",
     "gymnasium",
     "opencv-python",
@@ -145,6 +148,9 @@ ur5e = [
     "pyrealsense2; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "pyspacemouse>=2.0.0",
     "imageio[ffmpeg]",
+    "pypylon",  # Basler camera Python bindings (requires pylon SDK installed on system)
+    "pynput",   # Keyboard/mouse listener for test_ur5e_control.py teleoperation
+    "evdev",    # Linux input device interface for RLinf keyboard wrappers
 ]
 
 [tool.uv]

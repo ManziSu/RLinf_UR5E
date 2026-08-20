@@ -21,6 +21,11 @@ main_image_key: wrist_0
 spacemouse:
   pos_scale: 0.01
   rot_scale: 0.02
+  # Live rotation axes, in the frame rotation_frame names (default "tool").
+  # "z" keeps yaw only and locks roll/pitch, which keeps the peg upright during
+  # fine insertion. Use "xyz" for full 6-DOF teleop. XYZ translation is always
+  # free.
+  rotation_axes: z
 
 # Keyboard 'b' -> rlt_switch_flags (VLA ref-chunk -> Stage-2 actor handoff) is
 # enabled by the RLT stage config (env.train/eval.keyboard_reward_wrapper:
@@ -36,7 +41,7 @@ video_cfg:
 # gym.make only consumes `id`; all robot/task parameters live in override_cfg
 # below, which UR5eEnv turns into a UR5eRobotConfig.
 init_params:
-  id: "UR5ePegInsertionEnv-v1"
+  id: "UR5ePegManipulationEnv-v1"
   num_envs: null
 
 # Fields here are forwarded verbatim to UR5eRobotConfig(**override_cfg).
@@ -44,6 +49,9 @@ override_cfg:
   robot_ip: "192.168.1.10"  # Update with your UR5e IP
   camera_serials: []  # Add camera serials if available
   camera_type: "realsense"  # "realsense", "zed", "basler", or "lumos"
+  # Recorded frame size [width, height]. Not a sensor window: the full sensor is
+  # read out and scaled down to this size, so the field of view is unchanged.
+  camera_resolution: [640, 480]
   control_frequency: 500.0
   # End-effector pose increment control: action is
   # [dx, dy, dz, drx, dry, drz, gripper], normalized to [-1, 1] and scaled by
@@ -53,6 +61,11 @@ override_cfg:
   # Metres / radians of TCP motion at |action| == 1, per axis
   # [x, y, z, rx, ry, rz].
   pose_action_scale: [0.01, 0.01, 0.01, 0.02, 0.02, 0.02]
+  # Frame the rotation part of the action is composed in. "tool" (default) means
+  # drx turns about the *current* tool x axis, matching the reference teleop
+  # script; "base" turns about the fixed base x. Read by the env, the controller
+  # and the SpaceMouse/keyboard teleop wrappers alike, so all paths agree.
+  rotation_frame: "tool"
   # TCP position safety box [x, y, z] (m, base frame) applied before IK.
   # MUST be tuned to your cell before running on hardware; both bounds required.
   ee_pose_limit_min: [0.15, -0.40, 0.02]
@@ -67,8 +80,9 @@ override_cfg:
   reward_scale: 1.0  # Global scaling factor applied to all rewards
   step_frequency: 10.0
   target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]  # [x, y, z, rx, ry, rz]
-  reset_joint_qpos: [-1.57, -1.57, 1.57, -1.57, -1.57, 0.0]
-  joint_reset_qpos: [-1.57, -1.57, 1.57, -1.57, -1.57, 0.0]
+  # Standard home position: base 0°, shoulder -90°, elbow -90°, wrist1 -90°, wrist2 90°, wrist3 0°
+  reset_joint_qpos: [0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0]
+  joint_reset_qpos: [0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0]
   joint_limit_low: [-6.28, -6.28, -3.14, -6.28, -6.28, -6.28]
   joint_limit_high: [6.28, 6.28, 3.14, 6.28, 6.28, 6.28]
   max_num_steps: 100
@@ -79,4 +93,4 @@ override_cfg:
   save_video_path: null
   joint_reset_cycle: 20000
   success_hold_steps: 1
-  task_description: "ur5e peg insertion"
+  task_description: "ur5e peg manipulation"

@@ -786,13 +786,21 @@ agentic_requirements_file() {
     printf '%s\n' "$path"
 }
 
+# Echoes the `uv pip install` flags needed to reach PLATFORM_TORCH_INDEX.
+# apply_torch_override registers that index in pyproject.toml with
+# `explicit = true`, which only `uv sync` honors -- `uv pip install` would
+# otherwise look for the local-segment pins (e.g. torch==2.11.0+cu130) on PyPI
+# and fail to resolve. Expands to nothing when no platform index is in play.
+platform_index_args() {
+    [ -n "${PLATFORM_TORCH_INDEX:-}" ] || return 0
+    printf '%s\n' --extra-index-url "$PLATFORM_TORCH_INDEX" --index-strategy unsafe-best-match
+}
+
 install_engine_requirements() {
     local req="$1" engine_specs engine_req
     engine_specs=$(sed -n 's/^# engine: //p' "$req")
     local index_args=()
-    if [ -n "${PLATFORM_TORCH_INDEX:-}" ]; then
-        index_args=(--extra-index-url "$PLATFORM_TORCH_INDEX" --index-strategy unsafe-best-match)
-    fi
+    mapfile -t index_args < <(platform_index_args)
     env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" -r "$req"
     if [ -n "$engine_specs" ]; then
         engine_req=$(mktemp)
@@ -1609,6 +1617,17 @@ install_openpi_model() {
             install_polaris_env
             uv pip install "rlinf-openpi==0.1.1"
             ;;
+        ur5e)
+            create_and_sync_venv
+            install_common_embodied_deps
+            uv sync --extra ur5e --active $NO_INSTALL_RLINF_CMD
+            install_lerobot
+            if [ "$NO_ROOT" -eq 0 ]; then
+                bash $SCRIPT_DIR/embodied/ur5e_install.sh
+            fi
+            uv pip install "rlinf-openpi==0.1.1"
+            install_flash_attn
+            ;;
         *)
             echo "Environment '$ENV_NAME' is not supported for OpenPI model." >&2
             exit 1
@@ -1963,8 +1982,19 @@ install_qwen3_vl_model() {
 }
 
 install_lerobot() {
-    env -u UV_TORCH_BACKEND uv pip install \
+    # lerobot pulls torch/torchvision transitively, so it has to resolve the
+    # local-segment pins apply_torch_override wrote into override-dependencies
+    # (e.g. torchvision==0.26.0+cu130). Those wheels only exist on the platform
+    # index, hence platform_index_args.
+    local index_args=()
+    mapfile -t index_args < <(platform_index_args)
+    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" \
         "git+${GITHUB_PREFIX}https://github.com/huggingface/lerobot.git@${LEROBOT_COMMIT}"
+
+    # lerobot declares opencv-python-headless>=4.9.0, but realworld data collection
+    # needs GUI support (video player). Force-reinstall opencv-python to overwrite
+    # the headless version's cv2 module with the GUI-enabled one.
+    uv pip install --force-reinstall --no-deps opencv-python==4.11.0.86
 }
 
 install_franka_realworld_env() {
@@ -2026,6 +2056,7 @@ install_env_only() {
             ;;
         ur5e)
             uv sync --extra ur5e --active $NO_INSTALL_RLINF_CMD
+            install_lerobot
             if [ "$NO_ROOT" -eq 0 ]; then
                 bash $SCRIPT_DIR/embodied/ur5e_install.sh
             fi
