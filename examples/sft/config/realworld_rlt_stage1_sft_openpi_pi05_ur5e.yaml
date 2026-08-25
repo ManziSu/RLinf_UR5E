@@ -12,7 +12,7 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor: 0-0
+    actor: 6-7
 
 runner:
   task_type: sft
@@ -23,13 +23,19 @@ runner:
     logger_backends: ["tensorboard"]
 
   max_epochs: -1
-  max_steps: 20000
+  max_steps: 2000
   val_check_interval: -1
-  save_interval: 2000
+  save_interval: 500
 
 data:
-  # 指向阶段2采集的LeRobot数据集根目录(直接包含 data/ 和 meta/ 子目录)。
-  train_data_paths: "/path/to/HF_LEROBOT_HOME/ur5e_peg_insertion_rlt_stage1"
+  # LeRobot 数据集根目录(必须直接包含 data/ 和 meta/)。
+  # 采集配置 realworld_collect_data_ur5e.yaml 的
+  #   env.eval.data_collection.save_dir
+  # 只是外层目录,真正的数据集在它下面的 rank_<rank>/id_<shard>/。
+  # ⚠️ 采集侧 resume: True 时每次重新启动都会新建一个 id_<N> 分片,而
+  #    resolve_lerobot_repo_id 只取列表第一项 —— 多次采集必须在这里显式
+  #    指向某一个分片,或先把分片合并成一个数据集。
+  train_data_paths: "/DATA/disk1/mansu3/RLinf/RLinf_UR5E/dataset/RLT"
 
 actor:
   group_name: "ActorGroup"
@@ -43,25 +49,47 @@ actor:
     precision: null
     is_lora: False
     # pi0.5 base checkpoint 路径(或微调起点 checkpoint)。
-    model_path: "/path/to/pi05_base_or_finetuned_checkpoint"
-    # num_action_chunks = Stage2 的 ref_num_action_chunks,两者必须一致。
+    model_path: "/DATA/disk1/mansu3/RLinf/RLinf_UR5E/checkpoints/pi05_base"
+    # 必须同时等于 pi05_ur5e_state 的 action_horizon(=20)和 Stage2 的
+    # actor.model.ref_num_action_chunks。
     num_action_chunks: 20
     num_steps: 4
 
     openpi_data:
       # repo_id 同时充当 norm-stats 的 asset id。
       # 在 Stage2 的 rlt_feature_model.openpi_data.repo_id 里保持完全一致。
-      repo_id: "ur5e_peg_insertion_rlt_stage1"
-      # 阶段2计算的 norm_stats.json 路径(显式指定,避免依赖 checkpoint 内嵌统计)。
-      norm_stats_path: "/path/to/assets/ur5e_peg_insertion_rlt_stage1/norm_stats.json"
-      default_prompt: "insert the peg in the hole"
+      repo_id: "RLT"
+      # 先用采集出的数据集算 norm stats:
+      #   python toolkits/lerobot/calculate_norm_stats.py \
+      #     --config-name pi05_ur5e_state \
+      #     --repo-id <data.train_data_paths>
+      # 输出落在 <config.assets_dirs>/<repo_id>/norm_stats.json,把该路径填到这里。
+      norm_stats_path: "/DATA/disk1/mansu3/RLinf/RLinf_UR5E/assets/pi05_ur5e_state/RLT/norm_stats.json"
+      # ⚠️ 与采集侧的任务描述对齐。采集配置开了
+      #    enable_port_selection: True,SpaceMouse wrapper 会按端口写入
+      #    "pull out peg from port N" 之类的 dynamic_task_description,并且
+      #    record_task_description: True 会把它存进数据集,所以训练时
+      #    prompt_from_task=True 会优先用数据集里的文本;default_prompt 只是
+      #    缺失时的兜底,这里保持同一种句式以免分布不一致。
+      default_prompt: "pull out peg from port 2"
 
     openpi:
-      # UR5e 专用 dataconfig:使用 UR5eJointDataConfig(关节空间 pass-through
-      # 变换,无 rotation_6d/delta-action 转换)。也可以用 pi05_franka_state
-      # (维度无关,能吃 UR5e 25 维 state),但 pi05_ur5e_state 语义更清晰。
+      # UR5e 专用 dataconfig:UR5eJointDataConfig。动作是 7 维归一化 EE 增量
+      # [dx,dy,dz,drx,dry,drz,gripper],pass-through 只做零填充;state 则会被
+      # 改写:RealWorldEnv._wrap_obs 按字段名字母序拼出的 19 维
+      # [gripper(1)+tcp_force(6)+tcp_pose(6)+tcp_velocity(6)]
+      #   → UR5eStateRot6d 把 rotvec 换成 rot6d(19→22 维)
+      #   → UR5eStateSelect 丢掉 tcp_force 与 wx/wy(22→14 维)
+      # 因此不能换成 pi05_franka_state:那条链路不做 rot6d,|rotvec|~pi 处的
+      # 符号翻转会污染 norm stats。
       config_name: "pi05_ur5e_state"
-      num_images_in_input: 1   # 1 个 wrist_0 相机;如果接了第二个相机改为 2
+      # ⚠️ 必须等于采集侧 camera_serials 的相机数量。采集配置接了 3 台 Basler
+      #    (wrist_0/1/2),main_image_key=wrist_0 进 observation/image,余下两台
+      #    以 extra_view_image-0/1 写入数据集;UR5eJointInputs 把三路分别映射到
+      #    base_0_rgb / left_wrist_0_rgb / right_wrist_0_rgb —— 少填会让
+      #    value/RLT 的 prefix mask 漏掉后两台相机的 token。
+      #    与 Stage2 的 rollout.rlt_feature_model.openpi.num_images_in_input 一致。
+      num_images_in_input: 3
       train_expert_only: False
       noise_method: "flow_noise"
       noise_params: [0.16, 0.12, 200]
@@ -71,6 +99,13 @@ actor:
       # RLT 联合 SFT 目标: total_loss = rlt_loss + rlt_alpha * vla_loss
       use_rlt: True
       rlt_alpha: 1.0
+      # 显式写出:Stage2 的 actor.model.z_dim 必须等于这里的 rlt_embed_dim。
+      rlt_input_dim: 2048
+      rlt_embed_dim: 2048
+      rlt_num_rl_tokens: 1
+      # prefix 长度上限。rlt_image_only: False 时 prefix = 图像 token + 语言
+      # token = 3*256 + 200 = 968 ≤ 1024;若把相机减到 2 台可以调小,但要和
+      # Stage2 的 rlt_prefix_seq_len 保持一致(位置编码形状进 checkpoint)。
       rlt_prefix_seq_len: 1024
       rlt_image_only: False
       rlt_use_mask: True

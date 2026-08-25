@@ -52,6 +52,9 @@ from rlinf.envs.realworld.common.wrappers.reward_done_wrapper import (
     KeyboardRewardDoneMultiStageWrapper,
     KeyboardRewardDoneWrapper,
 )
+from rlinf.envs.realworld.common.wrappers.keyboard_reward_with_port_selection import (
+    KeyboardRewardWithPortSelection,
+)
 from rlinf.envs.realworld.common.wrappers.spacemouse_intervention import (
     SpacemouseIntervention,
 )
@@ -96,6 +99,9 @@ def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str], enable_port_selec
     if mode == "multi_stage":
         return KeyboardRewardDoneMultiStageWrapper(env)
     if mode == "single_stage":
+        # Use port-selection-aware wrapper if enabled
+        if enable_port_selection:
+            return KeyboardRewardWithPortSelection(env, enable_port_selection=True)
         return KeyboardRewardDoneWrapper(env)
     if mode == "start_end":
         if enable_port_selection:
@@ -114,7 +120,9 @@ def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str], enable_port_selec
     if mode == "eval_control":
         return KeyboardEvalControlWrapper(env)
     if mode == "rlt_policy_switch":
-        return KeyboardRLTPolicySwitchWrapper(env)
+        return KeyboardRLTPolicySwitchWrapper(
+            env, enable_port_selection=enable_port_selection
+        )
     return env
 
 

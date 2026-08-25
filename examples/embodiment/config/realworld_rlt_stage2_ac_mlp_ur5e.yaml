@@ -1,7 +1,12 @@
 defaults:
   # UR5e env config (replaces the Franka realworld_peg_insertion default).
-  - env/realworld_ur5e_peg_insertion@env.train
-  - env/realworld_ur5e_peg_insertion@env.eval
+  # ⚠️ 必须与采集配置 realworld_collect_data_ur5e.yaml 用同一个 env 组:
+  #    env/ 下只有 realworld_ur5e_peg_manipulation.yaml,它注册的 gym id
+  #    UR5ePegManipulationEnv-v1 是唯一存在的 UR5e 任务
+  #    (rlinf/envs/realworld/ur5e/tasks/__init__.py)。写 peg_insertion 会在
+  #    Hydra 组合阶段就报 "Could not find env/realworld_ur5e_peg_insertion"。
+  - env/realworld_ur5e_peg_manipulation@env.train
+  - env/realworld_ur5e_peg_manipulation@env.eval
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
@@ -17,16 +22,16 @@ cluster:
   num_nodes: 2
   component_placement:
     actor:
-      node_group: "4090"
+      node_group: "4060 Ti"
       placement: 0
     env:
       node_group: ur5e
       placement: 0
     rollout:
-      node_group: "4090"
+      node_group: "4060 Ti"
       placement: 0
   node_groups:
-    - label: "4090"
+    - label: "4060 Ti"
       node_ranks: 0
     - label: ur5e
       node_ranks: 1
@@ -34,9 +39,14 @@ cluster:
         # Must match @Hardware.register() in rlinf/scheduler/hardware/robots/ur5e.py
         type: UR5e
         configs:
-          - robot_ip: "192.168.1.10"   # Update with your UR5e IP
-            camera_serials: []         # Add RealSense serial numbers
-            camera_type: "realsense"
+          # ⚠️ 与采集配置 realworld_collect_data_ur5e.yaml 的 hardware.configs 对齐。
+          #    UR5eRobot.enumerate 会 ping robot_ip(不通直接 ConnectionError),
+          #    并逐个校验 camera_serials 是否真的接在本节点上。
+          #    camera_serials 留空会退化成自动枚举:三台相机凑不齐时
+          #    RealWorldEnv._wrap_obs 找不到 main_image_key=wrist_0 直接 KeyError。
+          - robot_ip: "192.168.15.1"
+            camera_serials: ["22993651", "22936333", "24229511"]
+            camera_type: "basler"
             controller_node_rank: 1
             node_rank: 1
 
@@ -116,15 +126,40 @@ env:
     total_num_envs: 1
     auto_reset: True
     ignore_terminations: False
-    # 'b' key -> rlt_switch_flags latches True -> Stage2 actor takes over from VLA.
-    keyboard_reward_wrapper: rlt_policy_switch
+    # 方案 B：人工按键给奖励，替代 ur5e_env._compute_reward 的几何判据。
+    #    enable_port_selection: True 时 single_stage 解析到
+    #    KeyboardRewardWithPortSelection（apply.py:_apply_keyboard_wrapper），
+    #    它 = KeyboardRLTPolicySwitchWrapper + 人工奖励：
+    #      'b'         交棒给 Stage2 actor（rlt_switch_flags 置 True，按下前
+    #                  由冻结的 pi0.5 驱动、不记 transition；每次 reset 复位）
+    #      'j'/'k'/'l' 奖励 -1（失败，终止）/ 0（进行中）/ +1（成功，终止）
+    #      '1'-'4'     选端口，'v' 打印按键表
+    #    奖励键刻意避开 'a'/'c'：KeyboardRewardDoneWrapper 用 a/b/c 打分，
+    #    那里的 'b' 是"中性奖励"，这里的 'b' 是"交棒 actor"，同排容易误触。
+    #    ⚠️ 键盘只有一套，必须保持 total_num_envs: 1（上方已设），
+    #       多环境并发会争抢同一个 evdev 设备。
+    keyboard_reward_wrapper: single_stage
+    # ✅ 端口选择:按 'v' 弹菜单、按 1-4 选端口,wrapper 用
+    #    PORT_TASK_TEMPLATES 写 info["dynamic_task_description"],
+    #    RealWorldEnv._wrap_obs 用它覆盖 obs["task_descriptions"],
+    #    从而与采集数据里的多端口 prompt 分布保持一致(默认
+    #    "pull out peg from port 1")。
+    enable_port_selection: True
+    # 超时惩罚：300 步未完成时给负奖励，避免 critic 把失败状态学成有价值。
+    # 设为 -1.0 时与按 'j' 的失败奖励相同，让 critic 学到"超时 = 失败"。
+    # 设为 0 则禁用（默认行为，超时时奖励为 0）。
+    timeout_penalty: -1.0
     max_episode_steps: 300
     max_steps_per_rollout_epoch: 300
     use_spacemouse: True
+    use_keyboard: False
     use_gello: False
+    # ⚠️ 与采集时的手感对齐(采集配置 spacemouse.pos_scale/rot_scale)。
+    #    base env realworld_ur5e_peg_manipulation.yaml 的默认值是 0.01/0.02,
+    #    是采集时的 3.3x / 2x,人工干预的 BC 目标会和示范分布不一致。
     spacemouse:
-      pos_scale: 0.01   # metres/step; tune for peg-insertion finesse
-      rot_scale: 0.02   # radians/step
+      pos_scale: 0.003  # metres/step, 同采集配置
+      rot_scale: 0.01   # radians/step, 同采集配置
       rotation_axes: z  # yaw only; roll/pitch locked. "xyz" for full 6-DOF
     override_cfg:
       is_dummy: False
@@ -133,8 +168,24 @@ env:
       # Update with your actual peg-insertion target pose [x, y, z, rx, ry, rz].
       target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]
       success_hold_steps: 1
+      # ⚠️ 相机必须与采集一致:base env 默认 camera_serials: [] +
+      #    camera_type: "realsense",这里覆盖成采集用的三台 Basler。
+      #    wrist_0 -> observation/image(main_image_key),
+      #    wrist_1/wrist_2 -> extra_view_image-0/1;
+      #    UR5eJointInputs._extract_extra_views 要求两路 extra view 都在,
+      #    少一路就 KeyError,与 num_images_in_input: 3 对应。
+      robot_ip: "192.168.15.1"
+      camera_serials: ["22993651", "22936333", "24229511"]
+      camera_type: "basler"
+      camera_resolution: [640, 480]
+      camera_names:
+        "22993651": wrist_0
+        "22936333": wrist_1
+        "24229511": wrist_2
+      gripper_type: "robotiq_2f85"
+      enable_gripper: true
       # Robotiq serial port — required to actuate the gripper during training.
-      gripper_port: null  # e.g. "/dev/ttyUSB0"
+      gripper_port: null  # null = URCap socket (63352), or e.g. "/dev/ttyUSB0"
 
   eval:
     rollout_epoch: 1
@@ -142,15 +193,17 @@ env:
     auto_reset: True
     ignore_terminations: False
     keyboard_reward_wrapper: rlt_policy_switch
+    enable_port_selection: True
     max_episode_steps: 100
     max_steps_per_rollout_epoch: 100
     use_fixed_reset_state_ids: False
     group_size: 1
     use_spacemouse: True
+    use_keyboard: False
     use_gello: False
     spacemouse:
-      pos_scale: 0.01
-      rot_scale: 0.02
+      pos_scale: 0.003  # 同采集配置
+      rot_scale: 0.01   # 同采集配置
       rotation_axes: z  # yaw only; roll/pitch locked. "xyz" for full 6-DOF
     override_cfg:
       is_dummy: False
@@ -158,6 +211,16 @@ env:
       max_num_steps: 100
       target_ee_pose: [0.3, 0.0, 0.3, -3.14, 0.0, 0.0]
       success_hold_steps: 1
+      robot_ip: "192.168.15.1"
+      camera_serials: ["22993651", "22936333", "24229511"]
+      camera_type: "basler"
+      camera_resolution: [640, 480]
+      camera_names:
+        "22993651": wrist_0
+        "22936333": wrist_1
+        "24229511": wrist_2
+      gripper_type: "robotiq_2f85"
+      enable_gripper: true
       gripper_port: null
     video_cfg:
       save_video: True
@@ -274,6 +337,12 @@ actor:
 
 reward:
   use_reward_model: False
+  # 方案 B：键盘人工奖励模式
+  # reward_mode 控制奖励时序：
+  #   - "per_step": 每步都用键盘奖励（不按键时为 0）
+  #   - "per_episode": episode 结束时才分配奖励（不适合 chunk-based SAC）
+  # 当前保持 per_step（默认），与 single_stage wrapper 的 always_replace 模式匹配。
+  reward_mode: per_step
 
 critic:
   use_critic_model: False

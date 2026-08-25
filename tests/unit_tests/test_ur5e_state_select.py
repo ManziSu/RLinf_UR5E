@@ -133,3 +133,64 @@ class TestRobustness:
         out = UR5eStateSelect()(data)
         assert out["prompt"] == "pull out the peg"
         np.testing.assert_array_equal(out["actions"], np.ones(7, dtype=np.float32))
+
+
+class TestChainAcceptsEitherEntryWidth:
+    """The chain runs on live 19-D observations and on stored 14-D frames alike.
+
+    ``CollectEpisodeWrapper._transform_state_for_storage`` applies this same pair
+    of transforms before writing frames, so a dataset read back through
+    ``data_transforms.inputs`` enters the chain already selected. Both transforms
+    must pass that width through, otherwise offline training and norm-stats
+    computation fail on the collector's own recordings -- and because
+    ``UR5eStateRot6d`` runs *first*, it is the one that has to tolerate 14-D.
+    """
+
+    @staticmethod
+    def _chain(state: np.ndarray) -> np.ndarray:
+        data = {"observation/state": state}
+        for transform in (UR5eStateRot6d(), UR5eStateSelect()):
+            data = transform(data)
+        return data["observation/state"]
+
+    def test_raw_19d_is_encoded_and_narrowed(self):
+        raw = np.arange(UR5E_RAW_STATE_DIM, dtype=np.float32)
+        assert self._chain(raw).shape == (UR5E_SELECTED_STATE_DIM,)
+
+    def test_stored_14d_passes_through_unchanged(self):
+        stored = self._chain(np.arange(UR5E_RAW_STATE_DIM, dtype=np.float32))
+        np.testing.assert_array_equal(self._chain(stored.copy()), stored)
+
+    def test_chain_is_idempotent(self):
+        raw = np.arange(UR5E_RAW_STATE_DIM, dtype=np.float32)
+        once = self._chain(raw)
+        np.testing.assert_array_equal(self._chain(self._chain(once.copy())), once)
+
+    def test_batched_stored_state_passes_through(self):
+        stored = np.stack([self._chain(_rot6d_state(i).copy()) for i in range(4)])
+        np.testing.assert_array_equal(self._chain(stored.copy()), stored)
+
+    def test_rot6d_accepts_selected_width(self):
+        state = np.arange(UR5E_SELECTED_STATE_DIM, dtype=np.float32)
+        out = UR5eStateRot6d()({"observation/state": state.copy()})
+        np.testing.assert_array_equal(out["observation/state"], state)
+
+    @pytest.mark.parametrize("width", [7, 13, 25, 32])
+    def test_rot6d_still_rejects_foreign_widths(self, width):
+        """A 25-D joint-layout state must not be silently reinterpreted."""
+        with pytest.raises(ValueError, match="channel-selected"):
+            UR5eStateRot6d()({"observation/state": np.zeros(width, dtype=np.float32)})
+
+    def test_selected_width_equal_to_raw_width_still_converts(self):
+        """When drop_indices makes the widths collide, converting wins.
+
+        ``drop_indices`` of length 3 leaves a 19-D selected state, identical in
+        width to a raw one. A raw state is the only reading that can be acted
+        on, so the pass-through must not swallow it.
+        """
+        raw = np.zeros(UR5E_RAW_STATE_DIM, dtype=np.float32)
+        raw[10:13] = [1.976, -2.442, 0.008]
+        out = UR5eStateRot6d(selected_state_dim=UR5E_RAW_STATE_DIM)(
+            {"observation/state": raw}
+        )
+        assert out["observation/state"].shape == (UR5E_ROT6D_STATE_DIM,)

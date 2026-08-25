@@ -81,6 +81,17 @@ Steps 2 and 3 sit in ``data_transforms.inputs``, which both the training
 dataloader and ``create_trained_policy`` execute, so the layout the norm stats
 were computed over is exactly the layout served at inference.
 
+Both are idempotent, which is what lets the chain accept either entry width:
+
+* **Live env** (``RealWorldEnv._wrap_obs``) hands over the raw 19-D state, and
+  steps 2 and 3 run for real: 19 → 22 → 14.
+* **Collected dataset** frames are already 14-D, because
+  ``CollectEpisodeWrapper._transform_state_for_storage`` runs this same pair of
+  transforms before writing them. Both steps pass 14-D through, so the chain is
+  a no-op and offline training reads exactly what the collector stored.
+
+The state reaching the model is 14-D on either path.
+
 Not handled here
 ----------------
 Two defects in raw teleop recordings need whole-episode context and so cannot
@@ -216,16 +227,18 @@ class UR5eJointDataConfig(DataConfigFactory):
 
         # Apply rot6d conversion to fix the rotvec sign ambiguity at |rotvec| ~ pi,
         # then validate dimensions. Actions are already normalized EE increments
-        # and pass through unchanged.
+        # and pass through unchanged. Both state transforms are idempotent, so
+        # the chain is a no-op on datasets that already store the selected width
+        # (CollectEpisodeWrapper applies the same pair before writing frames).
+        selected_state_dim = UR5E_ROT6D_STATE_DIM - len(self.dropped_state_indices)
         data_transforms = _transforms.Group(
             inputs=[
-                UR5eStateRot6d(),
+                UR5eStateRot6d(selected_state_dim=selected_state_dim),
                 UR5eStateSelect(drop_indices=self.dropped_state_indices),
                 UR5eJointInputs(
                     action_dim=model_config.action_dim,
                     model_type=model_config.model_type,
-                    expected_state_dim=UR5E_ROT6D_STATE_DIM
-                    - len(self.dropped_state_indices),
+                    expected_state_dim=selected_state_dim,
                     pad_state=self.pad_state,
                 ),
             ],
@@ -272,32 +285,44 @@ class UR5eStateRot6d(_transforms.DataTransformFn):
     Applied to ``observation/state`` before any normalization, so norm stats are
     computed over the continuous encoding. :class:`UR5eStateSelect` runs next
     and narrows this to the 14 channels the model actually sees.
+
+    Datasets recorded by ``CollectEpisodeWrapper`` already store the fully
+    transformed 14-D state (the collector runs this same pair of transforms
+    before writing frames), so that width is passed through untouched and the
+    whole chain becomes a no-op. Without it, the offline path would fail on its
+    own recordings: :class:`UR5eStateSelect` accepts 14-D but runs *second*, so
+    this transform would reject the state before it got there.
     """
 
     def __init__(
         self,
         rotvec_slice: slice = UR5E_STATE_ROTVEC_SLICE,
         raw_state_dim: int = UR5E_RAW_STATE_DIM,
+        selected_state_dim: int = UR5E_SELECTED_STATE_DIM,
     ):
         self.rotvec_slice = rotvec_slice
         self.raw_state_dim = raw_state_dim
+        self.selected_state_dim = selected_state_dim
 
     def __call__(self, data: dict) -> dict:
         """Replace the rotvec channels of ``observation/state`` with rot6d.
 
         Args:
-            data: Dict carrying ``"observation/state"``, shape ``(..., 19)``.
+            data: Dict carrying ``"observation/state"``, shape ``(..., 19)`` for
+                a live env observation or ``(..., 14)`` for a frame read back
+                from a collected dataset.
 
         Returns:
             The same dict with ``"observation/state"`` widened to
-            ``(..., 22)``. Already-converted states are passed through so the
-            transform is idempotent.
+            ``(..., 22)``. States that are already rot6d-encoded (22-D) or
+            already channel-selected (14-D) are passed through, so the
+            transform is idempotent and safe to re-run over stored data.
 
         Raises:
-            ValueError: If the state width is neither the raw nor the converted
-                dimension — most likely a dataset recorded under a different
-                observation layout (e.g. the older 25-D joint-state format),
-                which must not be silently reinterpreted.
+            ValueError: If the state width is none of the raw, converted, or
+                selected dimensions — most likely a dataset recorded under a
+                different observation layout (e.g. the older 25-D joint-state
+                format), which must not be silently reinterpreted.
         """
         if "observation/state" not in data:
             return data
@@ -306,12 +331,19 @@ class UR5eStateRot6d(_transforms.DataTransformFn):
         width = state.shape[-1]
         if width == UR5E_ROT6D_STATE_DIM:
             return data
+        # Already narrowed by UR5eStateSelect: the rotvec channels this
+        # transform rewrites no longer exist, so there is nothing to do. Guarded
+        # against a drop_indices choice that makes the selected width collide
+        # with the raw width, where converting is the correct reading.
+        if width == self.selected_state_dim and width != self.raw_state_dim:
+            return data
         if width != self.raw_state_dim:
             raise ValueError(
-                f"UR5e state must be {self.raw_state_dim}-D (raw) or "
-                f"{UR5E_ROT6D_STATE_DIM}-D (rot6d-encoded), got {state.shape}. "
-                "A 25-D state comes from the superseded joint-observation "
-                "layout and is not compatible with this config."
+                f"UR5e state must be {self.raw_state_dim}-D (raw), "
+                f"{UR5E_ROT6D_STATE_DIM}-D (rot6d-encoded), or "
+                f"{self.selected_state_dim}-D (channel-selected), got "
+                f"{state.shape}. A 25-D state comes from the superseded "
+                "joint-observation layout and is not compatible with this config."
             )
 
         rotvec = state[..., self.rotvec_slice]

@@ -51,6 +51,7 @@ class RealWorldEnv(gym.Env):
         self.use_fixed_reset_state_ids = cfg.use_fixed_reset_state_ids
         self.auto_reset = cfg.auto_reset
         self.ignore_terminations = cfg.ignore_terminations
+        self.timeout_penalty = cfg.get("timeout_penalty", 0.0)
         self.num_group = num_envs // cfg.group_size
         self.group_size = cfg.group_size
         self.main_image_key = cfg.main_image_key
@@ -269,6 +270,13 @@ class RealWorldEnv(gym.Env):
 
         obs = self._wrap_obs(raw_obs, dynamic_task_descriptions=dynamic_task)
         step_reward = self._calc_step_reward(_reward)
+
+        # Apply timeout penalty if configured and timeout occurred.
+        # Success takes priority: if the operator scored +1 on the final step,
+        # honor that instead of overwriting with timeout_penalty.
+        if self.timeout_penalty != 0.0 and timeout_truncations.any():
+            is_success = np.isclose(step_reward, 1.0)
+            step_reward = np.where(timeout_truncations & ~is_success, self.timeout_penalty, step_reward)
         success_current_step = np.isclose(step_reward, 1.0)
         intervene_flag = np.zeros(self.num_envs, dtype=bool)
         if "intervene_action" in infos:
