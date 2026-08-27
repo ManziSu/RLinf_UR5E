@@ -39,12 +39,12 @@ class KeyboardRLTPolicySwitchWrapper(gym.Wrapper):
     # Must stay identical to the collection wrappers' templates.
     PORT_OPTIONS = [1, 2, 3, 4]
     PORT_TASK_TEMPLATES = {
-        1: "pull out the peg beside port 2",
+        1: "pull out the peg from the port to the left of port 2",
         2: "pull out peg from port 2",
         3: "pull out peg from port 3",
-        4: "pull out the peg beside port 3",
+        4: "pull out the peg from the port to the right of port 3",
     }
-    DEFAULT_TASK_DESCRIPTION = "pull out peg from port 1"
+    DEFAULT_TASK_DESCRIPTION = "pull out peg from port 2"
 
     def __init__(self, env: gym.Env, enable_port_selection: bool = False):
         super().__init__(env)

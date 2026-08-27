@@ -66,6 +66,30 @@ def _detect_screen_size() -> tuple[int, int]:
     return _FALLBACK_SCREEN_SIZE
 
 
+def _find_managed_window(disp, root, window_name: str):
+    """Return the WM-managed X window titled ``window_name``, or None.
+
+    Must consult ``_NET_CLIENT_LIST`` rather than walking the tree by title.
+    Under a reparenting WM (mutter/GNOME, KWin) the client window is wrapped in
+    a decoration frame that inherits the title, and a depth-first search hits
+    the frame first. The frame has no ``WM_STATE`` and is absent from
+    ``_NET_CLIENT_LIST``, so a ``_NET_WM_STATE`` ClientMessage aimed at it is
+    silently discarded -- the failure mode this helper exists to avoid.
+    """
+    net_client_list = disp.intern_atom("_NET_CLIENT_LIST")
+    prop = root.get_full_property(net_client_list, X.AnyPropertyType)
+    if prop is None:
+        return None
+    for wid in prop.value:
+        win = disp.create_resource_object("window", wid)
+        try:
+            if win.get_wm_name() == window_name:
+                return win
+        except Exception:  # noqa: BLE001 - window may vanish mid-iteration
+            continue
+    return None
+
+
 def _set_window_always_on_top(window_name: str) -> None:
     """Set X11 window to always on top using EWMH protocol.
 
@@ -80,37 +104,24 @@ def _set_window_always_on_top(window_name: str) -> None:
         disp = xdisplay.Display()
         root = disp.screen().root
 
-        # Find the window by name (OpenCV window title) - search recursively
-        def find_window_recursive(win, name, depth=0):
-            if depth > 10:  # Prevent infinite loops
-                return None
-            try:
-                wm_name = win.get_wm_name()
-                if wm_name == name:
-                    return win
-            except:
-                pass
-            try:
-                children = win.query_tree().children
-                for child in children:
-                    found = find_window_recursive(child, name, depth + 1)
-                    if found:
-                        return found
-            except:
-                pass
-            return None
-
-        # Retry finding the window multiple times with longer delays
+        # The window only enters _NET_CLIENT_LIST once the WM has adopted it,
+        # which happens asynchronously after the first imshow maps it.
+        #
+        # Wait with cv2.waitKey rather than time.sleep. The window advertises
+        # _NET_WM_PING, and cv2's Qt event loop can only answer those pings while
+        # waitKey pumps it. Sleeping here leaves a mapped window that ignores
+        # pings, which is what makes the WM grey it out as "not responding".
         win = None
-        for attempt in range(20):  # Increased to 20 attempts
-            time.sleep(0.1)  # 100ms per attempt = up to 2 seconds total
-            win = find_window_recursive(root, window_name)
+        for attempt in range(20):  # up to 2 seconds total
+            cv2.waitKey(100)
+            win = _find_managed_window(disp, root, window_name)
             if win:
                 print(f"[VideoPlayer] Found window '{window_name}' after {attempt+1} attempts")
                 break
 
         if not win:
             print(f"[VideoPlayer] Warning: Could not find window '{window_name}' to set always-on-top")
+            disp.close()
             return
 
         # Set _NET_WM_STATE_ABOVE using client message (more reliable than change_property)
@@ -128,8 +139,24 @@ def _set_window_always_on_top(window_name: str) -> None:
         mask = X.SubstructureRedirectMask | X.SubstructureNotifyMask
         root.send_event(ev, event_mask=mask)
         disp.sync()
+
+        # Read the state back: the WM applies the request asynchronously and may
+        # decline it outright, so an unconditional success log would hide that.
+        applied = False
+        for _ in range(10):
+            cv2.waitKey(50)  # keeps answering _NET_WM_PING while we wait
+            prop = win.get_full_property(net_wm_state, X.AnyPropertyType)
+            if prop is not None and state_above in prop.value:
+                applied = True
+                break
         disp.close()
-        print(f"[VideoPlayer] Successfully set window '{window_name}' to always-on-top")
+        if applied:
+            print(f"[VideoPlayer] Set window '{window_name}' to always-on-top")
+        else:
+            print(
+                f"[VideoPlayer] Warning: window manager did not apply "
+                f"always-on-top to '{window_name}'"
+            )
     except (DisplayError, Exception) as e:
         print(f"[VideoPlayer] Failed to set always-on-top: {e}")
         pass
@@ -279,7 +306,8 @@ class VideoPlayer:
             if frame is None:
                 continue
 
-            if not window_created:
+            first_frame = not window_created
+            if first_frame:
                 # Created on the first frame, in this thread: OpenCV's Qt
                 # backend binds its event loop to the creating thread, and
                 # creating the window before any imshow/waitKey pumps that loop
@@ -291,13 +319,16 @@ class VideoPlayer:
                 init_h = int(self._max_size[1] * 0.5)
                 cv2.resizeWindow(_WINDOW_NAME, init_w, init_h)
 
-                # Set window to always on top using X11 protocol
-                _set_window_always_on_top(_WINDOW_NAME)
-
                 window_created = True
 
             cv2.imshow(_WINDOW_NAME, self._fit_to_screen(frame, self._max_size))
             cv2.waitKey(1)
+
+            if first_frame:
+                # Raised only after the window has real content and the event
+                # loop has been pumped once, so it can answer _NET_WM_PING
+                # while the always-on-top handshake waits on the WM.
+                _set_window_always_on_top(_WINDOW_NAME)
 
         if window_created:
             cv2.destroyWindow(_WINDOW_NAME)

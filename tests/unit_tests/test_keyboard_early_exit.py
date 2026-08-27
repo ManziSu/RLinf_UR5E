@@ -19,6 +19,9 @@ import gymnasium as gym
 import pytest
 
 from rlinf.envs.realworld.common.wrappers import (
+    keyboard_reward_with_port_selection as rlt_mod,
+)
+from rlinf.envs.realworld.common.wrappers import (
     keyboard_start_end_with_port_selection as port_mod,
 )
 from rlinf.envs.realworld.common.wrappers import keyboard_start_end_wrapper as base_mod
@@ -117,3 +120,89 @@ def test_recording_keys_still_work(module, cls_name, kwargs, monkeypatch):
     assert info["keyboard_event"] == "start"
     assert info["keyboard_phase"] == "rec"
     assert info["exit_requested"] is False
+
+
+# The Stage-2 reward wrapper shares the 'x' handshake but not the recording
+# phases, so it gets its own cases rather than joining WRAPPERS above: it
+# publishes 'rlt_policy_switch_event', not 'keyboard_event'.
+
+
+def _make_stage2(monkeypatch):
+    return _make(
+        rlt_mod,
+        "KeyboardRewardWithPortSelection",
+        monkeypatch,
+        enable_port_selection=True,
+    )
+
+
+def test_stage2_single_x_only_arms_the_request(monkeypatch):
+    env = _make_stage2(monkeypatch)
+    info = _press(env, "x")
+    assert info["rlt_policy_switch_event"] == "exit_request"
+    assert info["exit_requested"] is False
+    # Still armed, not confirmed: the arm keeps whatever gate state it had.
+    assert env._exit_confirmed is False
+
+
+def test_stage2_second_x_confirms_and_holds_the_arm(monkeypatch):
+    env = _make_stage2(monkeypatch)
+    _press(env, "2")
+    assert env.action_gate_open is True
+
+    _press(env, "x")
+    info = _press(env, "x")
+    assert info["rlt_policy_switch_event"] == "exit_confirmed"
+    assert info["exit_requested"] is True
+    # The safety property: the gate shuts on confirmation, before the runner
+    # has had any chance to wind the run down.
+    assert env.action_gate_open is False
+    # Latched for the runner's later polls.
+    assert _press(env)["exit_requested"] is True
+
+
+def test_stage2_other_key_cancels_the_request(monkeypatch):
+    env = _make_stage2(monkeypatch)
+    _press(env, "x")
+    _press(env, "v")
+    info = _press(env, "x")
+    assert info["rlt_policy_switch_event"] == "exit_request"
+    assert info["exit_requested"] is False
+
+
+def test_stage2_window_expiry_rearms_instead_of_confirming(monkeypatch):
+    env = _make_stage2(monkeypatch)
+    env.EXIT_CONFIRM_WINDOW_S = 0.05
+    _press(env, "x")
+    time.sleep(0.1)
+    info = _press(env, "x")
+    assert info["rlt_policy_switch_event"] == "exit_request"
+    assert info["exit_requested"] is False
+
+
+def test_stage2_exit_survives_reset(monkeypatch):
+    """A confirmed exit must not be cleared by an episode flip mid-wind-down."""
+    env = _make_stage2(monkeypatch)
+    _press(env, "x")
+    _press(env, "x")
+    _, info = env.reset()
+    assert info["exit_requested"] is True
+    assert env.action_gate_open is False
+
+
+def test_stage2_banner_after_exit_does_not_ask_for_a_port(monkeypatch):
+    """The post-confirmation banner must not contradict the confirmation.
+
+    An episode can still flip while the runner winds down. Prompting for a port
+    there read as if the exit had been dropped.
+    """
+    env = _make_stage2(monkeypatch)
+    _press(env, "x")
+    _press(env, "x")
+    logged: list[str] = []
+    monkeypatch.setattr(env, "_log", logged.append)
+
+    env.reset()
+
+    assert any("SHUTTING DOWN" in line for line in logged)
+    assert not any("pick a port" in line for line in logged)

@@ -29,6 +29,9 @@ from omegaconf import OmegaConf
 from rlinf.envs.realworld.venv import NoAutoResetSyncVectorEnv
 from rlinf.envs.utils import to_tensor
 from rlinf.scheduler import WorkerInfo
+from rlinf.utils.logging import get_logger
+
+_logger = get_logger()
 
 
 class RealWorldEnv(gym.Env):
@@ -124,6 +127,38 @@ class RealWorldEnv(gym.Env):
     def observation_space(self):
         return self.env.observation_space
 
+    def go_home(self) -> int:
+        """Move every underlying robot to its rest configuration.
+
+        Used on operator-requested shutdown so the arm parks in a known pose
+        instead of stopping wherever the last action left it. Robots that do not
+        implement ``go_to_rest`` (dummy envs, sim backends) are skipped.
+
+        Returns:
+            The number of robots that were actually homed.
+        """
+        homed = 0
+        for env_idx, inner in enumerate(self.env.envs):
+            # Resolved per env rather than via self.env.call(...): missing
+            # attributes make get_wrapper_attr raise, which would abort the whole
+            # shutdown on the first robot that has no go_to_rest.
+            try:
+                go_to_rest = inner.get_wrapper_attr("go_to_rest")
+            except AttributeError:
+                continue
+            if not callable(go_to_rest):
+                continue
+            try:
+                go_to_rest()
+                homed += 1
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                # A failed home must not mask the shutdown itself; the arm is
+                # already held by the action gate at this point.
+                _logger.exception(
+                    "Failed to home robot %d on shutdown; leaving it held.", env_idx
+                )
+        return homed
+
     @property
     def total_num_group_envs(self):
         return np.iinfo(np.uint8).max // 2  # TODO
@@ -186,7 +221,11 @@ class RealWorldEnv(gym.Env):
         episode_info["success_once"] = self.success_once.copy()
         episode_info["return"] = self.returns.copy()
         episode_info["episode_len"] = self.elapsed_steps.copy()
-        episode_info["reward"] = episode_info["return"] / episode_info["episode_len"]
+        # episode_len is 0 while the arm is held (the gate freezes the counter),
+        # so clamp the divisor instead of emitting nan into the metrics.
+        episode_info["reward"] = episode_info["return"] / np.maximum(
+            episode_info["episode_len"], 1
+        )
         episode_info["intervened_once"] = self.intervened_once
         episode_info["intervened_steps"] = self.intervened_steps
         episode_info["success_no_intervened"] = self.success_once.copy() & (
@@ -198,6 +237,15 @@ class RealWorldEnv(gym.Env):
     def reset(self, *, reset_state_ids=None, seed=None, options=None, env_idx=None):
         # TODO: handle partial reset
         raw_obs, infos = self.env.reset(seed=seed, options=options)
+
+        # Wrappers publish rlt_switch_flags as a plain bool, which the gymnasium
+        # vector env widens into a numpy array. step() normalizes it below; reset()
+        # must do the same, because _handle_auto_reset swaps the chunk's infos for
+        # these reset infos and EnvOutput requires a tensor.
+        if "rlt_switch_flags" in infos:
+            infos["rlt_switch_flags"] = to_tensor(
+                np.asarray(infos["rlt_switch_flags"], dtype=bool)
+            )
 
         # Check if any wrapper provided a dynamic task description
         dynamic_task = None
@@ -240,7 +288,8 @@ class RealWorldEnv(gym.Env):
         obs = to_tensor(obs)
         # Use dynamic task descriptions if provided, otherwise use static ones
         obs["task_descriptions"] = (
-            dynamic_task_descriptions if dynamic_task_descriptions is not None
+            dynamic_task_descriptions
+            if dynamic_task_descriptions is not None
             else self.task_descriptions
         )
         return obs
@@ -249,8 +298,18 @@ class RealWorldEnv(gym.Env):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
-        self._elapsed_steps += 1
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
+
+        # Steps spent holding the arm (no port picked yet, or a confirmed exit)
+        # must not eat the episode's step budget, or the operator's thinking time
+        # at the start of every episode would come out of max_episode_steps.
+        # action_gate_open is published as a plain bool and widened into a numpy
+        # array by the gymnasium vector env, hence the np.asarray. Envs without
+        # the keyboard wrapper (dummy, other robots) omit the key and keep the
+        # original always-count behaviour.
+        gate_open = infos.get("action_gate_open") if isinstance(infos, dict) else None
+        if gate_open is None or bool(np.asarray(gate_open).all()):
+            self._elapsed_steps += 1
 
         # Check if any wrapper provided a dynamic task description
         dynamic_task = None
@@ -276,7 +335,9 @@ class RealWorldEnv(gym.Env):
         # honor that instead of overwriting with timeout_penalty.
         if self.timeout_penalty != 0.0 and timeout_truncations.any():
             is_success = np.isclose(step_reward, 1.0)
-            step_reward = np.where(timeout_truncations & ~is_success, self.timeout_penalty, step_reward)
+            step_reward = np.where(
+                timeout_truncations & ~is_success, self.timeout_penalty, step_reward
+            )
         success_current_step = np.isclose(step_reward, 1.0)
         intervene_flag = np.zeros(self.num_envs, dtype=bool)
         if "intervene_action" in infos:

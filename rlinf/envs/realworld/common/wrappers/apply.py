@@ -92,7 +92,12 @@ def _validate_teleop_mode(**modes: bool) -> None:
         )
 
 
-def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str], enable_port_selection: bool = False) -> gym.Env:
+def _apply_keyboard_wrapper(
+    env: gym.Env,
+    mode: Optional[str],
+    enable_port_selection: bool = False,
+    require_port_before_action: bool = True,
+) -> gym.Env:
     config = env.get_wrapper_attr("config")
     if config.is_dummy or not mode:
         return env
@@ -101,7 +106,11 @@ def _apply_keyboard_wrapper(env: gym.Env, mode: Optional[str], enable_port_selec
     if mode == "single_stage":
         # Use port-selection-aware wrapper if enabled
         if enable_port_selection:
-            return KeyboardRewardWithPortSelection(env, enable_port_selection=True)
+            return KeyboardRewardWithPortSelection(
+                env,
+                enable_port_selection=True,
+                require_port_before_action=require_port_before_action,
+            )
         return KeyboardRewardDoneWrapper(env)
     if mode == "start_end":
         if enable_port_selection:
@@ -327,6 +336,7 @@ def apply_ur5e_wrappers(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
     env = _apply_keyboard_wrapper(
         env,
         keyboard_reward_wrapper,
-        enable_port_selection=cfg.get("enable_port_selection", False)
+        enable_port_selection=cfg.get("enable_port_selection", False),
+        require_port_before_action=cfg.get("require_port_before_action", True),
     )
     return env

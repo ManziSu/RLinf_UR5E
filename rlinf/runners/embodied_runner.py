@@ -449,12 +449,32 @@ class EmbodiedRunner:
         )
 
     def _finish_run(self) -> None:
+        # Release the robots before the loggers: this is the step that sends the
+        # UR5e servoStop/stopScript/disconnect sequence, and skipping it leaves
+        # the control script running on the arm and locked out of the next run.
+        # Placed here rather than in the early-exit branch so both 'x' and a
+        # normal max_steps finish release the hardware.
+        self._close_envs()
+
         self.metric_logger.finish()
 
         # Stop logging thread
         self.stop_logging = True
         self.log_queue.join()  # Wait for all queued logs to be processed
         self.log_thread.join(timeout=1.0)
+
+    def _close_envs(self) -> None:
+        """Release env-side hardware; never block the rest of the shutdown."""
+        close = getattr(self.env, "close", None)
+        if close is None:
+            return
+        try:
+            close().wait()
+        except Exception:  # noqa: BLE001 - the loggers must still be flushed
+            self.logger.exception(
+                "Closing the envs on shutdown failed; the robot may still hold "
+                "its RTDE connection. Check the teach pendant before restarting."
+            )
 
     def _should_profile_step(self, step_idx: int) -> bool:
         return self._profile_all_steps or (
@@ -560,7 +580,42 @@ class EmbodiedRunner:
                 eval_metrics=eval_metrics,
             )
 
+            # Double-tap 'x' on the env keyboard: stop here rather than at
+            # max_steps. Checked after logging so this step's metrics still land.
+            # The env wrapper already holds the arm on confirmation.
+            if self._exit_requested_by_operator():
+                self.logger.info(
+                    "Operator requested an early exit; homing the robot, saving "
+                    "a checkpoint and stopping."
+                )
+                # Home before checkpointing: parking the arm is the physical
+                # safety step, and a slow or failing save must not leave it
+                # stopped wherever the last action put it.
+                self._home_robots_on_exit()
+                self._save_checkpoint()
+                break
+
         self._finish_run()
+
+    def _exit_requested_by_operator(self) -> bool:
+        """True when any env worker latched a keyboard-confirmed early exit."""
+        poll = getattr(self.env, "poll_exit_requested", None)
+        if poll is None:
+            return False
+        return any(bool(flag) for flag in poll().wait() if flag is not None)
+
+    def _home_robots_on_exit(self) -> None:
+        """Park the robots in their rest pose; never block the shutdown."""
+        go_home = getattr(self.env, "go_home", None)
+        if go_home is None:
+            return
+        try:
+            go_home().wait()
+        except Exception:  # noqa: BLE001 - shutdown must still checkpoint
+            self.logger.exception(
+                "Homing the robot on exit failed; the arm is still held by the "
+                "action gate. Continuing with the checkpoint."
+            )
 
     def run_pipeline(self):
         start_step = self.global_step

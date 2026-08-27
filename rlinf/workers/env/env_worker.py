@@ -218,6 +218,9 @@ class EnvWorker(Worker):
         ]
 
     def init_worker(self):
+        # Latched once a keyboard wrapper confirms a double-tap 'x' early exit.
+        self._exit_requested = False
+
         # This is a barrier to ensure all envs' initial setup upon import is done
         # Essential for RealWorld env to ensure initial ROS node setup is done
         self.broadcast(
@@ -517,6 +520,12 @@ class EnvWorker(Worker):
         rlt_switch_flags = (
             infos["rlt_switch_flags"] if "rlt_switch_flags" in infos else None
         )
+        # Latch the operator's early-exit request. Published as a plain bool and
+        # widened into a numpy array by the gymnasium vector env, so read it via
+        # np.asarray rather than trusting it to be truthy on its own.
+        if isinstance(infos, dict) and "exit_requested" in infos:
+            if bool(np.asarray(infos["exit_requested"]).any()):
+                self._exit_requested = True
         if self.cfg.env.train.auto_reset and chunk_dones.any():
             if "intervene_action" in infos["final_info"]:
                 intervene_actions = infos["final_info"]["intervene_action"]
@@ -1399,6 +1408,72 @@ class EnvWorker(Worker):
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 
         return eval_metrics
+
+    def go_home(self) -> int:
+        """Park every train robot in its rest pose on operator-requested exit.
+
+        Called by the runner after the loop breaks, so the arm ends in a known
+        configuration instead of wherever the last action left it. For the peg
+        task ``go_to_rest`` releases the peg first (see
+        ``UR5ePegManipulationEnv.go_to_rest``), leaving it in the hole rather
+        than dragging it out along the homing path.
+        """
+        homed = 0
+        for env in self.env_list:
+            go_home = get_env_attr(env, "go_home")
+            if not callable(go_home):
+                continue
+            homed += go_home()
+        if homed:
+            self.log_info(f"Parked {homed} robot(s) in the rest pose.")
+        return homed
+
+    def close(self) -> int:
+        """Release every env's hardware before the process goes away.
+
+        Without this the run just ends and the worker is torn down, so the UR5e
+        ``servoStop`` / ``stopScript`` / ``disconnect`` sequence in
+        ``UR5eController.stop`` never runs: the control script keeps running on
+        the robot and locks the arm out of the next process. ``__del__`` is not a
+        substitute — the controller is its own Ray actor and its control thread is
+        a daemon, so neither is guaranteed to run on shutdown.
+
+        Mirrors the data-collection path, which ends ``run()`` with
+        ``self.env.close()`` (see ``examples/embodiment/collect_real_data.py``).
+
+        Returns:
+            The number of envs whose ``close`` completed without raising.
+        """
+        closed = 0
+        # Both lists: eval envs hold their own controller/camera handles, and a
+        # config can enable either or both.
+        for env in [*self.env_list, *self.eval_env_list]:
+            close = get_env_attr(env, "close")
+            if not callable(close):
+                continue
+            try:
+                close()
+                closed += 1
+            except Exception:  # noqa: BLE001 - one bad handle must not strand the rest
+                # Keep going: aborting here would skip the remaining envs and
+                # leave their robots connected, which is what this method exists
+                # to prevent.
+                self.log_warning(
+                    "Failed to close an env during shutdown; continuing with the "
+                    "others. Check the teach pendant if the arm stays locked."
+                )
+        if closed:
+            self.log_info(f"Closed {closed} env(s) and released their hardware.")
+        return closed
+
+    def poll_exit_requested(self) -> bool:
+        """Whether the operator confirmed an early exit via the keyboard.
+
+        A separate query rather than an ``interact`` metric: ``interact`` runs
+        every value in ``env_metrics`` through ``torch.cat``, which a scalar bool
+        cannot survive.
+        """
+        return self._exit_requested
 
     def get_actor_split_num(self):
         send_num = self._component_placement.get_world_size("env") * self.stage_num

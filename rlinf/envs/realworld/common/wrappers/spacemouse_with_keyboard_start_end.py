@@ -93,10 +93,10 @@ class SpacemouseWithKeyboardStartEnd(gym.Wrapper):
     # Port number options
     PORT_OPTIONS = [1, 2, 3, 4]
     PORT_TASK_TEMPLATES = {
-        1: "pull out the peg beside port 2",
+        1: "pull out the peg from the port to the left of port 2",
         2: "pull out peg from port 2",
         3: "pull out peg from port 3",
-        4: "pull out the peg beside port 3",
+        4: "pull out the peg from the port to the right of port 3",
     }
 
     def __init__(
@@ -143,7 +143,7 @@ class SpacemouseWithKeyboardStartEnd(gym.Wrapper):
         self._recording = False
         self._waiting_for_port = False
         self._selected_port = None
-        self._current_task_description = "pull out peg from port 1"  # Default
+        self._current_task_description = "pull out peg from port 2"  # Default
         self._last_segment_ts = -math.inf
         self._last_press_ts: dict[str, float] = {}
         self._enable_port_selection = enable_port_selection

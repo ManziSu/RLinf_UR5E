@@ -729,25 +729,42 @@ class TrajectoryReplayBuffer:
                             extra, epoch_len + 1, *tensor.shape[1:]
                         )[:, 1:]
                         tensor = tensor.reshape(traj_len, *tensor.shape[2:])
-                flat[field] = tensor.reshape(-1, *tensor.shape[2:])
+                # Only fold the B dimension when dim >= 3 ([T, B, ...] -> [T*B, ...]).
+                # 2D tensors are already [T, D]; reshaping them with shape[2:]=()
+                # would incorrectly flatten both axes into a single length-T*D vector,
+                # causing _get_max_num_samples to read T*D instead of T and allocating
+                # cache_size * T * D elements (e.g. 200 * 63488 for z_rl -> OOM).
+                if tensor.dim() >= 3:
+                    flat[field] = tensor.reshape(-1, *tensor.shape[2:])
+                else:
+                    flat[field] = tensor
 
         if trajectory.curr_obs:
             flat["curr_obs"] = {}
             for key, tensor in trajectory.curr_obs.items():
                 if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
-                    flat["curr_obs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    if tensor.dim() >= 3:
+                        flat["curr_obs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    else:
+                        flat["curr_obs"][key] = tensor
 
         if trajectory.next_obs:
             flat["next_obs"] = {}
             for key, tensor in trajectory.next_obs.items():
                 if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
-                    flat["next_obs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    if tensor.dim() >= 3:
+                        flat["next_obs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    else:
+                        flat["next_obs"][key] = tensor
 
         if trajectory.forward_inputs:
             flat["forward_inputs"] = {}
             for key, tensor in trajectory.forward_inputs.items():
                 if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
-                    flat["forward_inputs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    if tensor.dim() >= 3:
+                        flat["forward_inputs"][key] = tensor.reshape(-1, *tensor.shape[2:])
+                    else:
+                        flat["forward_inputs"][key] = tensor
 
         return flat
 
